@@ -62,12 +62,14 @@ Run ONE instance. The holiday list above is an example: use the official NEPSE c
 
 | NPT (Mon-Fri) | Job |
 |---|---|
-| 10:30 | health and schema check |
-| 11:15 to 15:00 | 15m, every 15 minutes (+20 s) |
+| 10:25 | wake, health and schema check |
+| 10:30 | pre-session 15m execution (+20 s) |
+| 10:45 to 11:00 | quiet; no scheduled jobs |
+| 11:00 to 15:00 | regular 15m, every 15 minutes (+20 s) |
 | 12:00 to 15:00 | 1h (+20 s) |
 | 15:05 | daily (+20 s) |
-| 15:08, 15:30 | recompute all timeframes, final summary |
-| every start | catch-up, any day or hour |
+| 15:08 | recompute all timeframes, final summary |
+| 15:35 | log idle state; wait for next 10:25 wake |
 
 ## Settings (environment)
 SIGNAL_TRADING_DAYS (mon,tue,wed,thu,fri), SIGNAL_HOLIDAYS, SIGNAL_NAIVE_TZ,
@@ -652,12 +654,14 @@ def run_self_test() -> bool:
 # ==========================================================================
 NPT = ZoneInfo(MARKET_TZ)
 
-INIT_TIME = time(10, 30)       # system initialisation
-OPEN_TIME = time(11, 0)        # market opens
-CLOSE_TIME = time(15, 0)       # market closes
-DAILY_TIME = time(15, 5)       # final daily calculation
-WRAPUP_TIME = time(15, 8)      # catch-up + summary (after the daily job)
-POST_CLOSE_LIMIT = time(15, 30)  # intraday jobs never run after this
+WAKE_TIME = time(10, 25)       # wake/check DB and initialise before pre-session
+PRESESSION_EXEC_TIME = time(10, 30)  # begin producing indicators for pre-session candles
+QUIET_START = time(10, 45)      # no jobs scheduled during the 15-minute quiet window
+OPEN_TIME = time(11, 0)         # normal market session begins
+CLOSE_TIME = time(15, 0)        # market closes
+DAILY_TIME = time(15, 5)        # final daily calculation
+WRAPUP_TIME = time(15, 8)        # post-close recomputation and summary
+SLEEP_TIME = time(15, 35)        # enter idle period until next trading day
 
 # NEPSE trades Monday-Friday (2026 schedule). Override if the exchange changes it again.
 _DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")  # index = date.weekday()
@@ -1048,12 +1052,17 @@ def _logged(name: str):
 
 
 def _in_intraday_window(now: datetime) -> bool:
-    return OPEN_TIME <= now.time() <= POST_CLOSE_LIMIT
+    """True during pre-session calculation (10:30-10:45) or regular session (11:00-15:00).
+
+    The 10:45-11:00 quiet gap is intentional.
+    """
+    t = now.time()
+    return (PRESESSION_EXEC_TIME <= t < QUIET_START) or (OPEN_TIME <= t <= CLOSE_TIME)
 
 
 @_logged("initialize_session")
 def job_initialize() -> None:
-    """10:30: health-check DB, verify schema, (re)detect UPSERT strategy, reset state."""
+    """10:25: health-check DB, verify schema, (re)detect UPSERT strategy, reset state."""
     for attempt in range(1, DB_RETRIES + 1):
         if check_database_connection():
             break
@@ -1072,8 +1081,12 @@ def job_initialize() -> None:
 
 @_logged("process_15m")
 def job_15m() -> None:
-    if _in_intraday_window(now_npt()):
+    now = now_npt()
+    if _in_intraday_window(now):
+        logger.info("15m execution window active (%s NPT)", now.strftime("%H:%M:%S"))
         run_cycle(["15m"])
+    else:
+        logger.debug("15m job skipped outside active windows (%s NPT)", now.strftime("%H:%M:%S"))
 
 
 @_logged("process_1h")
@@ -1089,7 +1102,7 @@ def job_daily() -> None:
 
 @_logged("market_wrapup")
 def job_wrapup() -> None:
-    """Recompute every timeframe (catches late or corrected candles), then summarise."""
+    """15:08: recompute all timeframes (catches late/corrected candles), then summarise."""
     if not is_trading_day(now_npt().date()):
         return
     results = run_cycle(list(TIMEFRAMES), recompute=True)
@@ -1103,6 +1116,13 @@ def job_wrapup() -> None:
     for tf, n, latest in rows:
         logger.info("WRAP-UP %s: %d symbols stored, newest candle_start=%s", tf, n,
                     _utc(latest).tz_convert(NPT) if latest is not None else None)
+
+
+@_logged("enter_idle")
+def job_enter_idle() -> None:
+    """15:35: no more market-data jobs today; scheduler remains asleep until 10:25."""
+    logger.info("Daily processing finished. Idle until next scheduled wake at %s NPT.",
+                WAKE_TIME.strftime("%H:%M"))
 
 
 @_logged("startup_catchup")
@@ -1132,21 +1152,26 @@ def build_scheduler():
         return CronTrigger(day_of_week=CRON_DAYS, timezone=MARKET_TZ, **kw)
 
     s = SETTLE_SECONDS
-    sched.add_job(job_initialize, cron(hour=INIT_TIME.hour, minute=INIT_TIME.minute, second=0),
-                  id="initialize_session", replace_existing=True)
-    sched.add_job(  # 11:15, 11:30, 11:45, 12:00 ... 15:00
+    # Daily wake/init at 10:25 NPT. Pre-session execution at 10:30, then deliberately
+    # no scheduled work from 10:45 through 10:59. Regular session starts exactly 11:00.
+    sched.add_job(job_initialize, cron(hour=WAKE_TIME.hour, minute=WAKE_TIME.minute, second=0),
+                  id="wake_initialize", replace_existing=True)
+    sched.add_job(job_15m, cron(hour=10, minute=30, second=s),
+                  id="process_15m_pre_session", replace_existing=True)
+    sched.add_job(  # regular 15m: exactly 11:00, then every 15 minutes through 15:00
         job_15m,
-        OrTrigger([cron(hour=11, minute="15,30,45", second=s),
+        OrTrigger([cron(hour=11, minute="0,15,30,45", second=s),
                    cron(hour="12-14", minute="0,15,30,45", second=s),
                    cron(hour=15, minute=0, second=s)]),
-        id="process_15m", replace_existing=True)
+        id="process_15m_regular", replace_existing=True)
     sched.add_job(job_1h, cron(hour="12,13,14,15", minute=HOURLY_MINUTES, second=s),
                   id="process_1h", replace_existing=True)
     sched.add_job(job_daily, cron(hour=DAILY_TIME.hour, minute=DAILY_TIME.minute, second=s),
                   id="process_daily", replace_existing=True)
-    sched.add_job(job_wrapup, cron(hour=WRAPUP_TIME.hour,
-                                   minute=f"{WRAPUP_TIME.minute},{POST_CLOSE_LIMIT.minute}", second=0),
+    sched.add_job(job_wrapup, cron(hour=WRAPUP_TIME.hour, minute=WRAPUP_TIME.minute, second=0),
                   id="market_wrapup", replace_existing=True)
+    sched.add_job(job_enter_idle, cron(hour=SLEEP_TIME.hour, minute=SLEEP_TIME.minute, second=0),
+                  id="enter_idle", replace_existing=True)
     return sched
 
 
@@ -1163,8 +1188,17 @@ def run_scheduler() -> int:
         return 1
     logger.info("Database connection OK")
 
-    job_initialize()
-    job_startup_catchup()
+    # Avoid doing catch-up work immediately when launched overnight/after close.
+    # The 10:25 scheduled wake performs initialization; missed work can be caught up
+    # during the active processing windows. If launched inside an active window, initialise now.
+    current = now_npt()
+    if WAKE_TIME <= current.time() <= SLEEP_TIME and is_trading_day(current.date()):
+        job_initialize()
+        if _in_intraday_window(current) or (OPEN_TIME <= current.time() <= CLOSE_TIME):
+            job_startup_catchup()
+    else:
+        logger.info("Started outside daily active window; idling until %s NPT on a trading day",
+                    WAKE_TIME.strftime("%H:%M"))
     sched = build_scheduler()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: sched.shutdown(wait=False))
