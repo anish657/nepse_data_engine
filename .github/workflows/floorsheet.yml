@@ -19,6 +19,7 @@ permissions:
 jobs:
   run-engine:
     runs-on: ubuntu-latest
+    environment: production   # must match the environment name; ENV_FILE is stored there
     timeout-minutes: 345    # GitHub hard limit is 360; 10:00 -> 15:05 NPT is ~5h05m
 
     steps:
