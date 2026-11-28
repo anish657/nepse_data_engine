@@ -1,1702 +1,2204 @@
 """
-Signal_calculator.py
-====================
+NEPSE Live Floorsheet Engine
+============================
+Runs 10:30 -> 15:05 NPT. No weekday / holiday calendar: a day is a trading day only when the floorsheet
+shows contract numbers dated today (YYYYMMDD prefix). Pre-session 10:30 + 10:45, regular 11:00-15:00,
+finalization 15:00-15:05. Every minute it scrapes ONLY the new floorsheet
+rows (SN | Contract No. | Symbol | Buyer | Seller | Qty | Rate | Amount), keeps them in a local
+SQLite file, and pushes two PostgreSQL tables (create them with market_tables.sql first):
 
-All-in-one NEPSE technical indicator engine (single file):
+  * market_snapshot  one row per stock = its latest summary. Updated every minute from the
+                     whole day's trades: latest_price = last trade, open_price = first trade,
+                     total_quantity / total_transactions / total_amount = day totals,
+                     last_trade_at = when the newest trade was scraped. A stock that has not
+                     traded today keeps its previous values; on its first trade of a new day the
+                     row moves to that date and previous_close = the old latest_price.
+  * market_candles   OHLCV bars for 15m, 1h and 1d (the 1d bar = the whole 11:00-15:00 session).
+                     Each bar is written once when its window closes; 1d is written after the
+                     15:03 cutoff. 15m / 1h windows that were NOT watched live (late start, outage)
+                     are skipped - never written with guessed times. The 1d bar always uses the
+                     whole day's trades. A flat candle (volume 0) is written only for windows that
+                     were watched live and had no trade. 1m / 5m are not produced.
 
-  Part 1 - calculation : fetch candles from ``market_candles`` and compute
-                         RSI, MACD, EMA, Bollinger Bands, volume SMA, RVOL.
-  Part 2 - persistence : keep ONE latest row per (stock_symbol, timeframe) in
-                         ``technical_indicators`` via an atomic UPSERT, driven by
-                         an Asia/Kathmandu market-time scheduler.
+Run (venv active, common/db.py available for Postgres):
 
-Database access reuses the existing ``common.db`` module (engine, SessionLocal,
-check_database_connection, close_database_connection). No second engine, no
-credentials in this file.
+    python floorsheet_engine.py                      # runs forever: sleeps between sessions
+    python floorsheet_engine.py --single-day         # today's session only, then exit
+    python floorsheet_engine.py --no-db              # scrape + local store only
+    python floorsheet_engine.py --timeframes 15m,1h  # only these candle timeframes
+    python floorsheet_engine.py --once --force --no-db   # one test cycle, any time
 
-Layout
-------
-  1. Calculation config        5. Scheduler config + market calendar
-  2. Database retrieval        6. Retry helpers + repository (UPSERT)
-  3. Data preparation          7. Incremental processing
-  4. Pure calculations         8. Scheduler jobs + APScheduler setup
-     (+ self-tests)            9. Diagnostics + CLI
+Pre-session + trading date (added)
+  - Pre-session trades are REAL trades. One scrape runs at 10:30:03 and one at 10:45:03 NPT; every
+    contract found is stored (PK trade_date + contract_no => never twice). The 10:45 scrape also picks up
+    anything the 10:30 scrape missed. A late start runs ONE catch-up scrape for the slots already past
+    (slots finished earlier are remembered in the SQLite meta table and not repeated).
+  - The trade date of a row is the first 8 digits of its contract number (YYYYMMDD), cross-checked against
+    the page banner (see contract_trade_date / assign_trade_dates / classify_market_state).
+  - Trades first seen before 11:00, in the first scrape at the 11:00 open (they happened since the 10:45 scrape),
+    or with a contract number lower than a known pre-session trade (found late) are all pre-session.
+  - Pre-session trades from the 10:30 and 10:45 scrapes get separate 15m buckets (10:30 and 10:45).
+    They are also included in the first 1h candle (11:00-12:00) and in the daily candle.
+    The regular 1h grid stays anchored at 11:00. Late-discovered pre-session rows without a reliable
+    15m slot remain in PRE for 15m, but are included in the first 1h and daily candle.
 
-Run
----
-    python Signal_calculator.py --self-test          # maths checks, DB not touched
-    python Signal_calculator.py --verify-schema
-    python Signal_calculator.py --list-symbols
-    python Signal_calculator.py --calc --symbol NABIL --timeframe 1h --tail 5   # print only
-    python Signal_calculator.py --diagnose           # timestamps, alignment, constraint\n    python Signal_calculator.py --quality-check       # read-only OHLCV validation
-    python Signal_calculator.py --once [--timeframe 15m] [--force] [--as-of 2026-11-26T12:00]
-    python Signal_calculator.py --once --force --recompute   # rebuild all latest rows
-    python Signal_calculator.py --run                # long-running scheduler
+Behaviour
+  - Started early? It waits for the 10:30 pre-session scrape, then 11:00 NPT. Never stops scraping between 11:00 and 15:05.
+  - Market-day detection (no weekday / holiday calendar): READ-ONLY probes of the floorsheet look for a contract
+    number dated today (NPT). 10:30-10:35: a probe every 2 min (they go on every 2 min until 11:00 once today's
+    contracts were seen = provisional trading day). At 11:00 a fresh confirmation check always runs: today's contract
+    found -> regular engine; none found -> no trading data today, scraping stops and the next detection is tomorrow
+    10:30. A failed check (browser / network / website error) is never read as "no trading": it is retried, and when
+    it stays unverifiable the regular engine runs and its own 11:05 rule (no_trading_today) decides.
+  - New rows only: each contract is stored once (PRIMARY KEY on trade_date + contract_no; the
+    floorsheet SN is stored too). The scraper walks pages only until it reaches stored rows.
+  - Data finished (no new rows)? Re-check after 3s, 5s, 8s, then 1 minute. Still nothing ->
+    the browser is restarted and scraping resumes from the stored contracts / SN.
+  - Any failure: 3 attempts with 2s / 4s / 8s backoff (browser restarted), then the cycle is
+    skipped and the loop goes on.
+  - Postgres down? Data stays in SQLite flagged unsynced and is pushed on a later cycle.
+  - Started after 15:05 on a trading day? One catch-up scrape reads the full floorsheet, then the
+    1d candle and snapshot are written. Started late in the session? Same, from the first scrape.
+  - After 15:05 NPT a completeness check re-reads the whole floorsheet, logs a WARNING for every
+    trade the local store was missing (and stores it), then the last windows are finalized and
+    (unless --single-day) the engine sleeps until the next day's pre-session.
+  - Browser restarts log the contract no. / SN the scrape resumes after.
+  - Cycles run at hh:mm:03 every minute, so a scrape (and the candle write) happens ~3s after every
+    15m / 1h boundary; that first scrape's new trades are stamped into the window that just closed.
 
-Requirements (pip install ...)
-------------------------------
-pandas>=2.0
-numpy>=1.24
-SQLAlchemy>=2.0,<3
-psycopg2-binary>=2.9
-APScheduler>=3.10,<4
-tzdata; sys_platform == "win32"
-
-Tests and SQL
--------------
-    python Signal_calculator.py --test          # set TEST_DATABASE_URL for PostgreSQL tests
-    python Signal_calculator.py --print-sql     # validation queries and indexes
-
-## Check before the first write
-1. `--diagnose`: if candle_start is `timestamp without time zone` and shows Nepal wall-clock
-   values, set `SIGNAL_NAIVE_TZ=Asia/Kathmandu` (default `UTC`). Both tables are assumed to share
-   one convention. With timestamptz the setting is ignored.
-2. 1h candle starts: for 11:00, 12:00... keep the default; for 10:30, 11:30... set `SIGNAL_HOURLY_MINUTES=0,30`.
-3. Compare a few values with your charting tool. Check `volume_sma_20` convention (below).
-
-## Run during trading hours
-    SIGNAL_HOLIDAYS=2026-12-25 python Signal_calculator.py --run
-
-Start it before 10:30 under systemd, Docker or a Windows service with restart-on-failure.
-Run ONE instance. The holiday list above is an example: use the official NEPSE calendar.
-
-| NPT (Mon-Fri) | Job |
-|---|---|
-| 10:30 | health and schema check |
-| 11:15 to 15:00 | 15m, every 15 minutes (+20 s) |
-| 12:00 to 15:00 | 1h (+20 s) |
-| 15:05 | daily (+20 s) |
-| 15:08, 15:30 | recompute all timeframes, final summary |
-| every start | catch-up, any day or hour |
-
-## Settings (environment)
-SIGNAL_TRADING_DAYS (mon,tue,wed,thu,fri), SIGNAL_HOLIDAYS, SIGNAL_NAIVE_TZ,
-SIGNAL_HOURLY_MINUTES, SIGNAL_BATCH_SIZE (25), SIGNAL_LOOKBACK (100),
-SIGNAL_SETTLE_SECONDS (20), SIGNAL_DB_RETRIES (3), SIGNAL_DB_RETRY_DELAY (2),
-SIGNAL_CANDLE_TABLE, SIGNAL_INDICATOR_TABLE, LOG_LEVEL (DEBUG shows each symbol).
-
-## Conventions and limits
-- volume_sma_20 averages the PREVIOUS 20 candles (excludes the current one). Many charting
-  tools include the current candle, so their figure will differ.
-- Bollinger uses population standard deviation. RSI uses Wilder smoothing. EMAs are SMA seeded.
-- Gaps are not filled; windows count available candles. Missing volume gives an empty RVOL.
-- Prices are used as stored; bonus/rights adjustments are the candle source's job.
-- Early closes are not modelled (15:00 close assumed).
-- Late candle corrections are picked up by the post-close recompute or `--recompute`.
-
-## Architecture
-APScheduler (one worker thread) -> scan newest completed candle per symbol -> batches of 25:
-one candle query, pure pandas/numpy maths, one UPSERT transaction. A non-transient batch
-failure is retried symbol by symbol. Older candles never overwrite newer rows.
-
-## Troubleshooting
-| Symptom | Check |
-|---|---|
-| Nothing processed | trading day, holidays, `--diagnose` timeframes and timestamps |
-| Values lag by hours | SIGNAL_NAIVE_TZ |
-| "No UNIQUE constraint" warning | --print-sql query 6, then the index SQL (--print-sql) |
-| numeric field overflow | query 9; widen the column (rvol_20 can be large) |
-| Symbol has no row | fewer than 9 candles, or search log for FAILED |
-| 1h one cycle late | SIGNAL_HOURLY_MINUTES, or raise SIGNAL_SETTLE_SECONDS |
-| Job missed | restart, or `--once --force` |
-
-Calculation conventions
------------------------
-* Every (stock_symbol, timeframe) series is processed in isolation, sorted
-  ascending by ``candle_start``. Stocks / timeframes are never mixed.
-* Only COMPLETED candles are used. A candle is complete when its end time
-  <= ``as_of`` (default: now, UTC). End time = min(candle_start + timeframe
-  length, market close of that local day). Market close defaults to 15:00
-  Asia/Kathmandu, so the last 1h candle (14:30-15:00) completes at 15:00 and a
-  1day candle completes at 15:00.
-* Everything is causal: a value on row *t* only uses rows <= *t*.
-* RSI(14)   : Wilder's smoothing. Seeded with the simple average of the first
-              14 price changes (first value at the 15th candle).
-* EMA(n)    : alpha = 2/(n+1), seeded with the SMA of the first n closes
-              (first value at the n-th candle).
-* MACD      : line = EMA12 - EMA26; signal = EMA9 of the MACD line (seeded with
-              the SMA of the first 9 MACD values); histogram = line - signal.
-* Bollinger : middle = SMA20(close); bands = middle +/- 2 * population
-              standard deviation (ddof=0) over the same 20 closes.
-* Volume SMA: ``volume_sma_20`` = mean volume of the PREVIOUS 20 candles
-              (current candle excluded), per the RVOL definition.
-* Data      : gaps are not synthesised (windows count available candles);
-              missing volume -> NaN volume average; close <= 0 rows are skipped.
-* RVOL      : ``rvol_20`` = volume / volume_sma_20; NaN when the average is 0
-              or unavailable (no division by zero).
-* Not enough history -> the indicator is NaN (None in ``to_records``); rows are
-  never dropped or back-filled.
+Needs: selenium, beautifulsoup4, sqlalchemy, tzdata, common/db.py, psycopg2 (bulk upserts).
 """
-
-from __future__ import annotations
 
 import argparse
 import logging
-import math
 import os
+import math
 import re
-import signal
+import sqlite3
 import sys
-import threading
-import time as time_module
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from enum import Enum
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import numpy as np
-import pandas as pd
-from sqlalchemy import MetaData, Table, insert, inspect, select, text, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, SQLAlchemyError
-from sqlalchemy.orm import Session
 
-# Existing project database module (adjust only if your path differs).
-from common.db import SessionLocal, check_database_connection, close_database_connection, engine
-
-logger = logging.getLogger("signal_engine")
-T = TypeVar("T")
-
-# ==========================================================================
-# 1. Calculation configuration
-# ==========================================================================
-def _table_name(env: str, default: str) -> str:
-    """Table names are interpolated into SQL, so only plain identifiers are accepted."""
-    name = os.getenv(env, default)
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-        raise ValueError(f"{env} must be a plain table name, got {name!r}")
-    return name
-
-
-CANDLE_TABLE = _table_name("SIGNAL_CANDLE_TABLE", "market_candles")
-INDICATOR_TABLE = _table_name("SIGNAL_INDICATOR_TABLE", "technical_indicators")
-
-# "1day" and "1d" are both accepted; whichever the table does not use is a no-op.
-TIMEFRAMES: tuple[str, ...] = ("15m", "1h", "1day", "1d")
-DAILY_JOB_TIMEFRAMES = ["1day", "1d"]
-_TIMEFRAME_LENGTH = {
-    "15m": pd.Timedelta(minutes=15),
-    "1h": pd.Timedelta(hours=1),
-    "1day": pd.Timedelta(days=1),
-    "1d": pd.Timedelta(days=1),  # alias, in case rows use '1d'
-}
-_DAILY_TIMEFRAMES = {"1day", "1d"}
-
-MARKET_TZ = "Asia/Kathmandu"
-MARKET_CLOSE = time(15, 0)
-# Zone of the values in a "timestamp WITHOUT time zone" column (ignored for timestamptz).
-NAIVE_TZ = os.getenv("SIGNAL_NAIVE_TZ", "UTC")
-
-# Candles fetched per (symbol, timeframe). Slowest indicator needs 34 candles;
-# the extra history lets the recursive (EMA / Wilder) values converge.
-DEFAULT_LOOKBACK = 100
-LOOKBACK = int(os.getenv("SIGNAL_LOOKBACK", "100"))
-
-RSI_PERIOD = 14
-MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
-EMA_SHORT, EMA_LONG = 9, 21
-BB_PERIOD, BB_STD = 20, 2.0
-VOLUME_PERIOD = 20
-
-CANDLE_COLUMNS = ["stock_symbol", "timeframe", "candle_start", "open", "high", "low", "close", "volume"]
-INDICATOR_COLUMNS = [
-    "rsi_14", "macd_line", "macd_signal", "macd_histogram",
-    "ema_9", "ema_21", "bb_upper", "bb_middle", "bb_lower",
-    "volume_sma_20", "rvol_20",
-]
-RESULT_COLUMNS = ["stock_symbol", "timeframe", "candle_start", *INDICATOR_COLUMNS]
-
-
-# ==========================================================================
-# 2. Database retrieval (no math in here)
-# ==========================================================================
-def verify_schema(session: Session) -> dict[str, list[str]]:
-    """Check that the expected tables/columns exist. Returns {table: missing_columns}.
-
-    A missing table is reported as ``{table: ["<table missing>"]}``.
-    """
-    expected = {
-        CANDLE_TABLE: CANDLE_COLUMNS + ["created_at", "updated_at"],
-        INDICATOR_TABLE: ["stock_symbol", "timeframe", "candle_start", *INDICATOR_COLUMNS],
-    }
-    insp = inspect(session.get_bind())
-    problems: dict[str, list[str]] = {}
-    for table, cols in expected.items():
-        if not insp.has_table(table):
-            problems[table] = ["<table missing>"]
-            continue
-        present = {c["name"] for c in insp.get_columns(table)}
-        missing = [c for c in cols if c not in present]
-        if missing:
-            problems[table] = missing
-    return problems
-
-
-def get_all_stock_symbols(session: Session, timeframe: Optional[str] = None) -> list[str]:
-    """Return every distinct stock symbol found in ``market_candles`` (sorted)."""
-    sql = f"SELECT DISTINCT stock_symbol FROM {CANDLE_TABLE}"
-    params: dict[str, Any] = {}
-    if timeframe:
-        sql += " WHERE timeframe = :tf"
-        params["tf"] = timeframe
-    sql += " ORDER BY stock_symbol"
-    rows = session.execute(text(sql), params).scalars().all()
-    return [r for r in rows if r]
-
-
-def _utc(value: Any) -> pd.Timestamp:
-    """One stored timestamp -> aware UTC (naive values are read in NAIVE_TZ)."""
-    ts = pd.Timestamp(value)
-    if ts.tzinfo is None:
-        ts = ts.tz_localize(NAIVE_TZ)
-    return ts.tz_convert("UTC")
-
-
-def _utc_series(values: pd.Series) -> pd.Series:
-    if len(values) and pd.Timestamp(values.iloc[0]).tzinfo is None:
-        return pd.to_datetime(values).dt.tz_localize(NAIVE_TZ).dt.tz_convert("UTC")
-    return pd.to_datetime(values, utc=True)
-
-
-def _as_naive(value: datetime) -> datetime:
-    return _utc(value).tz_convert(NAIVE_TZ).tz_localize(None).to_pydatetime()
-
-
-def _db_param(session: Session, value: datetime) -> datetime:
-    """Express a query bound the same way market_candles.candle_start is stored."""
-    data_type = session.execute(
-        text("SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() "
-             "AND table_name = :t AND column_name = 'candle_start'"), {"t": CANDLE_TABLE}).scalar()
-    return _as_naive(value) if data_type == "timestamp without time zone" else value
-
-
-def get_candles_batch(
-    session: Session,
-    symbols: Sequence[str],
-    timeframe: str,
-    lookback: int = DEFAULT_LOOKBACK,
-    as_of: Optional[datetime] = None,
-) -> dict[str, pd.DataFrame]:
-    """Newest ``lookback`` candles for each symbol, in ONE query.
-
-    Duplicate candle_start rows resolve to the most recently updated one, and do
-    not consume the LIMIT. Incomplete candles are not filtered here.
-    """
-    if timeframe not in _TIMEFRAME_LENGTH:
-        raise ValueError(f"Unsupported timeframe {timeframe!r}; expected one of {TIMEFRAMES}")
-    # Fetch extra rows so filtering an unfinished candle still yields the requested
-    # number of completed candles (per-symbol LATERAL query, never cross-symbol).
-    params: dict[str, Any] = {"symbols": list(symbols), "tf": timeframe, "limit": lookback + 3}
-    bound = ""
-    if as_of is not None:
-        bound = "AND candle_start <= :as_of"
-        params["as_of"] = _db_param(session, as_of)
-    sql = f"""
-        SELECT c.* FROM unnest(CAST(:symbols AS text[])) AS s(sym)
-        CROSS JOIN LATERAL (
-            SELECT DISTINCT ON (candle_start)
-                   stock_symbol, timeframe, candle_start, open, high, low, close, volume
-            FROM {CANDLE_TABLE}
-            WHERE stock_symbol = s.sym AND timeframe = :tf AND close IS NOT NULL {bound}
-            ORDER BY candle_start DESC, updated_at DESC NULLS LAST
-            LIMIT :limit
-        ) AS c
-    """
-    df = pd.DataFrame(session.execute(text(sql), params).all(), columns=CANDLE_COLUMNS)
-    return {sym: _clean_candles(g) for sym, g in df.groupby("stock_symbol", sort=False)}
-
-
-def get_historical_candles(
-    session: Session,
-    stock_symbol: str,
-    timeframe: str,
-    lookback: int = DEFAULT_LOOKBACK,
-    as_of: Optional[datetime] = None,
-) -> pd.DataFrame:
-    """Single-symbol wrapper around :func:`get_candles_batch`, ascending by candle_start."""
-    found = get_candles_batch(session, [stock_symbol], timeframe, lookback, as_of)
-    return found.get(stock_symbol, pd.DataFrame(columns=CANDLE_COLUMNS))
-
-
-# ==========================================================================
-# 3. Data preparation
-# ==========================================================================
-def _clean_candles(df: pd.DataFrame) -> pd.DataFrame:
-    """Normalise dtypes (Decimal -> float), sort ascending, drop duplicates / null closes."""
-    if df.empty:
-        return df.copy()
-    out = df.copy()
-    out["candle_start"] = _utc_series(out["candle_start"])
-    for col in ("open", "high", "low", "close"):
-        out[col] = pd.to_numeric(out[col], errors="coerce").astype(float)
-    volume = pd.to_numeric(out["volume"], errors="coerce").astype(float)
-    out["volume"] = volume
-    numeric = out[["open", "high", "low", "close"]].to_numpy(float)
-    finite_prices = np.isfinite(numeric).all(axis=1)
-    positive_prices = (numeric > 0).all(axis=1)
-    o, h, l, c = (out[col].to_numpy(float) for col in ("open", "high", "low", "close"))
-    valid_ohlc = (h >= np.maximum.reduce([o, l, c])) & (l <= np.minimum.reduce([o, h, c]))
-    valid_volume = np.isfinite(volume.to_numpy()) & (volume.to_numpy() >= 0)
-    valid = finite_prices & positive_prices & valid_ohlc & valid_volume
-    rejected = int((~valid).sum())
-    if rejected:
-        logger.warning("Rejected %d invalid OHLCV candle(s); reasons include non-finite/non-positive prices, inconsistent OHLC, or invalid volume", rejected)
-    out = out.loc[valid]
-    duplicates = int(out.duplicated(subset=["candle_start"], keep=False).sum())
-    if duplicates:
-        logger.warning("Detected %d duplicate timestamp row(s); newest source update retained", duplicates)
-    out = out.drop_duplicates(subset=["candle_start"], keep="last")
-    return out.sort_values("candle_start").reset_index(drop=True)
-
-
-def filter_completed_candles(
-    candles: pd.DataFrame,
-    timeframe: str,
-    as_of: Optional[datetime] = None,
-    market_tz: str = MARKET_TZ,
-    market_close: time = MARKET_CLOSE,
-) -> pd.DataFrame:
-    """Keep only candles that have fully closed at ``as_of`` (default: now)."""
-    if candles.empty:
-        return candles
-    now = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now(tz="UTC")
-    if now.tzinfo is None:
-        now = now.tz_localize("UTC")
-
-    local = candles["candle_start"].dt.tz_convert(market_tz)
-    close_ts = local.dt.normalize() + pd.Timedelta(hours=market_close.hour, minutes=market_close.minute)
-    if timeframe in _DAILY_TIMEFRAMES:
-        end = close_ts
-    else:
-        nominal_end = local + _TIMEFRAME_LENGTH[timeframe]
-        # Only a candle that STARTS before the close is truncated at the close.
-        truncated = (local < close_ts) & (nominal_end > close_ts)
-        end = nominal_end.where(~truncated, close_ts)
-    done = end <= now.tz_convert(market_tz)
-    dropped = int((~done).sum())
-    if dropped:
-        logger.debug("Dropped %d incomplete %s candle(s)", dropped, timeframe)
-    return candles.loc[done].reset_index(drop=True)
-
-
-# ==========================================================================
-# 4. Pure calculations (no database access)
-# ==========================================================================
-def _seeded_ema(values: np.ndarray, period: int) -> np.ndarray:
-    """EMA seeded with the SMA of the first ``period`` valid values.
-
-    Leading NaNs are allowed; NaNs after the first valid value are not.
-    """
-    out = np.full(len(values), np.nan)
-    valid = np.flatnonzero(~np.isnan(values))
-    if valid.size < period:
-        return out
-    first = int(valid[0])
-    seed_idx = first + period - 1
-    if seed_idx >= len(values) or np.isnan(values[first : seed_idx + 1]).any():
-        return out
-    alpha = 2.0 / (period + 1)
-    out[seed_idx] = values[first : seed_idx + 1].mean()
-    for i in range(seed_idx + 1, len(values)):
-        v = values[i]
-        out[i] = out[i - 1] if np.isnan(v) else alpha * v + (1 - alpha) * out[i - 1]
-    return out
-
-
-def calculate_ema(close: pd.Series, period: int) -> pd.Series:
-    """Exponential moving average (SMA-seeded)."""
-    return pd.Series(_seeded_ema(close.to_numpy(float), period), index=close.index, name=f"ema_{period}")
-
-
-def calculate_rsi(close: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
-    """Wilder RSI. 100 when avg loss is 0 and avg gain > 0; 50 when both are 0."""
-    c = close.to_numpy(float)
-    n = len(c)
-    out = np.full(n, np.nan)
-    if n > period:
-        delta = np.diff(c, prepend=np.nan)
-        gain = np.where(delta > 0, delta, 0.0)
-        loss = np.where(delta < 0, -delta, 0.0)
-        avg_g = gain[1 : period + 1].mean()
-        avg_l = loss[1 : period + 1].mean()
-
-        def _rsi(g: float, l: float) -> float:
-            if l == 0:
-                return 100.0 if g > 0 else 50.0
-            return 100.0 - 100.0 / (1.0 + g / l)
-
-        out[period] = _rsi(avg_g, avg_l)
-        for i in range(period + 1, n):
-            avg_g = (avg_g * (period - 1) + gain[i]) / period
-            avg_l = (avg_l * (period - 1) + loss[i]) / period
-            out[i] = _rsi(avg_g, avg_l)
-    return pd.Series(out, index=close.index, name="rsi_14")
-
-
-def calculate_macd(
-    close: pd.Series,
-    fast: int = MACD_FAST,
-    slow: int = MACD_SLOW,
-    signal: int = MACD_SIGNAL,
-) -> pd.DataFrame:
-    """MACD line, signal line and histogram."""
-    c = close.to_numpy(float)
-    line = _seeded_ema(c, fast) - _seeded_ema(c, slow)
-    sig = _seeded_ema(line, signal)
-    return pd.DataFrame(
-        {"macd_line": line, "macd_signal": sig, "macd_histogram": line - sig},
-        index=close.index,
-    )
-
-
-def calculate_bollinger_bands(
-    close: pd.Series, period: int = BB_PERIOD, num_std: float = BB_STD
-) -> pd.DataFrame:
-    """Bollinger Bands using population standard deviation (ddof=0)."""
-    roll = close.rolling(window=period, min_periods=period)
-    middle = roll.mean()
-    std = roll.std(ddof=0)
-    return pd.DataFrame(
-        {"bb_upper": middle + num_std * std, "bb_middle": middle, "bb_lower": middle - num_std * std},
-        index=close.index,
-    )
-
-
-def calculate_rvol(volume: pd.Series, period: int = VOLUME_PERIOD) -> pd.DataFrame:
-    """Average volume of the previous ``period`` candles and relative volume."""
-    # round() removes rolling-sum float residue that could turn a zero average into ~1e-12
-    avg = volume.shift(1).rolling(window=period, min_periods=period).mean().round(8)
-    rvol = volume / avg.where(avg > 0)  # zero / missing average -> NaN, no ZeroDivisionError
-    return pd.DataFrame({"volume_sma_20": avg, "rvol_20": rvol}, index=volume.index)
-
-
-def calculate_all_indicators(candles: pd.DataFrame) -> pd.DataFrame:
-    """Compute every indicator for ONE symbol + timeframe series of completed candles.
-
-    ``candles`` must contain stock_symbol, timeframe, candle_start, close, volume.
-    Returns a DataFrame with :data:`RESULT_COLUMNS` (one row per input candle).
-    """
-    if candles.empty:
-        return pd.DataFrame(columns=RESULT_COLUMNS)
-    if candles["stock_symbol"].nunique() != 1 or candles["timeframe"].nunique() != 1:
-        raise ValueError("calculate_all_indicators expects a single stock_symbol and timeframe")
-
-    df = candles.sort_values("candle_start").reset_index(drop=True)
-    close = df["close"].astype(float)
-    volume = df["volume"].astype(float)
-
-    result = pd.concat(
-        [
-            df[["stock_symbol", "timeframe", "candle_start"]],
-            calculate_rsi(close),
-            calculate_macd(close),
-            calculate_ema(close, EMA_SHORT).rename("ema_9"),
-            calculate_ema(close, EMA_LONG).rename("ema_21"),
-            calculate_bollinger_bands(close),
-            calculate_rvol(volume),
-        ],
-        axis=1,
-    )
-    return result[RESULT_COLUMNS]
-
-
-# ==========================================================================
-# 4b. Calculation orchestration (calculation only, no writes)
-# ==========================================================================
-def calculate_for_symbol_timeframe(
-    session: Session,
-    stock_symbol: str,
-    timeframe: str,
-    lookback: int = DEFAULT_LOOKBACK,
-    as_of: Optional[datetime] = None,
-    tail: Optional[int] = None,
-    raw: Optional[pd.DataFrame] = None,
-) -> pd.DataFrame:
-    """Fetch, filter to completed candles, compute indicators for one pair.
-
-    ``tail`` keeps only the last N result rows (warm-up rows are still used for
-    the math, they are just not returned).
-    """
-    if raw is None:
-        raw = get_historical_candles(session, stock_symbol, timeframe, lookback, as_of)
-    candles = filter_completed_candles(raw, timeframe, as_of)
-    if candles.empty:
-        logger.info("%s %s: no completed candles", stock_symbol, timeframe)
-        return pd.DataFrame(columns=RESULT_COLUMNS)
-    if len(candles) < MACD_SLOW + MACD_SIGNAL - 1:
-        logger.info(
-            "%s %s: only %d candles; slower indicators will be NaN", stock_symbol, timeframe, len(candles)
-        )
-    result = calculate_all_indicators(candles)
-    return result.tail(tail).reset_index(drop=True) if tail else result
-
-
-def calculate_all(
-    session: Optional[Session] = None,
-    symbols: Optional[Sequence[str]] = None,
-    timeframes: Optional[Iterable[str]] = None,
-    lookback: int = DEFAULT_LOOKBACK,
-    as_of: Optional[datetime] = None,
-    tail: Optional[int] = None,
-) -> pd.DataFrame:
-    """Run the engine for every symbol x timeframe (symbols auto-discovered if omitted).
-
-    A failure on one pair is logged and skipped; the rest still complete.
-    """
-    tfs = list(timeframes) if timeframes else list(TIMEFRAMES)
-    owns_session = session is None
-    if owns_session:
-        session = SessionLocal()
-    assert session is not None
-    try:
-        syms = list(symbols) if symbols else get_all_stock_symbols(session)
-        logger.info("Calculating indicators for %d symbol(s) x %d timeframe(s)", len(syms), len(tfs))
-        frames: list[pd.DataFrame] = []
-        for sym in syms:
-            for tf in tfs:
-                try:
-                    res = calculate_for_symbol_timeframe(session, sym, tf, lookback, as_of, tail)
-                    if not res.empty:
-                        frames.append(res)
-                except Exception:  # noqa: BLE001 - isolate per-pair failures
-                    logger.exception("Failed for %s %s", sym, tf)
-                    session.rollback()
-        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=RESULT_COLUMNS)
-    finally:
-        if owns_session:
-            session.close()
-
-
-def to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
-    """Convert results to plain dicts, NaN -> None (ready for DB upserts in Part 2)."""
-    if df.empty:
-        return []
-    out = df.astype(object).where(df.notna(), None)
-    return out.to_dict("records")
-
-
-# ==========================================================================
-# 4c. Independent tests (no database required)
-# ==========================================================================
-def _make_candles(prices: Sequence[float], volumes: Sequence[float], tf: str = "1h") -> pd.DataFrame:
-    start = pd.Timestamp("2026-01-04 04:45", tz="UTC")  # 10:30 Asia/Kathmandu
-    step = _TIMEFRAME_LENGTH[tf]
-    return pd.DataFrame(
-        {
-            "stock_symbol": "TEST",
-            "timeframe": tf,
-            "candle_start": [start + i * step for i in range(len(prices))],
-            "open": prices, "high": prices, "low": prices,
-            "close": np.asarray(prices, float),
-            "volume": np.asarray(volumes, float),
-        }
-    )
-
-
-def run_self_test() -> bool:
-    """Sanity checks for the maths and for look-ahead safety."""
-    ok = True
-
-    def check(name: str, cond: bool) -> None:
-        nonlocal ok
-        ok &= bool(cond)
-        print(f"[{'PASS' if cond else 'FAIL'}] {name}")
-
-    n = 80
-    flat = calculate_all_indicators(_make_candles([100.0] * n, [1000] * n))
-    last = flat.iloc[-1]
-    check("flat price: RSI == 50", last.rsi_14 == 50)
-    check("flat price: EMA == price", abs(last.ema_9 - 100) < 1e-9 and abs(last.ema_21 - 100) < 1e-9)
-    check("flat price: MACD == 0", abs(last.macd_line) < 1e-9 and abs(last.macd_histogram) < 1e-9)
-    check("flat price: BB bands collapse", last.bb_upper == last.bb_lower == last.bb_middle == 100)
-    check("flat volume: RVOL == 1", abs(last.rvol_20 - 1) < 1e-9)
-
-    up = calculate_all_indicators(_make_candles(np.arange(1, n + 1, dtype=float), [500] * n))
-    check("rising price: RSI == 100", up.iloc[-1].rsi_14 == 100)
-    check("rising price: MACD line > 0", up.iloc[-1].macd_line > 0)
-
-    check("warm-up: RSI first value at index 14", up.rsi_14.first_valid_index() == 14)
-    check("warm-up: EMA21 first value at index 20", up.ema_21.first_valid_index() == 20)
-    check("warm-up: MACD signal first value at index 33", up.macd_signal.first_valid_index() == 33)
-    check("warm-up: RVOL first value at index 20", up.rvol_20.first_valid_index() == 20)
-
-    zero = calculate_all_indicators(_make_candles([100.0] * 40, [0] * 40))
-    check("zero volume: RVOL is NaN, no crash", zero.rvol_20.isna().all())
-
-    rng = np.random.default_rng(7)
-    prices = 100 + np.cumsum(rng.normal(0, 1, 150))
-    vols = rng.integers(100, 5000, 150)
-    full = calculate_all_indicators(_make_candles(prices, vols))
-    part = calculate_all_indicators(_make_candles(prices[:100], vols[:100]))
-    same = np.allclose(full.loc[:99, INDICATOR_COLUMNS].to_numpy(float),
-                       part[INDICATOR_COLUMNS].to_numpy(float), equal_nan=True)
-    check("no look-ahead: prefix results equal full-series results", same)
-
-    c = _make_candles([100.0] * 3, [1, 1, 1], "1h")  # 10:30, 11:30, 12:30 NPT
-    as_of = pd.Timestamp("2026-01-04 07:00", tz="UTC")  # 12:45 NPT
-    done = filter_completed_candles(c, "1h", as_of)
-    check("completed filter: 12:30 candle excluded at 12:45", len(done) == 2)
-
-    last_c = _make_candles([100.0], [1], "1h")
-    last_c["candle_start"] = pd.Timestamp("2026-01-04 08:45", tz="UTC")  # 14:30 NPT
-    after = pd.Timestamp("2026-01-04 09:15", tz="UTC")  # 15:00 NPT
-    check("completed filter: 14:30-15:00 candle completes at 15:00",
-          len(filter_completed_candles(last_c, "1h", after)) == 1)
-
-    print("ALL TESTS PASSED" if ok else "SOME TESTS FAILED")
-    return ok
-
-
-# ==========================================================================
-# 5. Scheduler configuration (override via env vars; no credentials here)
-# ==========================================================================
-NPT = ZoneInfo(MARKET_TZ)
-
-INIT_TIME = time(10, 30)       # system initialisation
-OPEN_TIME = time(11, 0)        # market opens
-CLOSE_TIME = time(15, 0)       # market closes
-DAILY_TIME = time(15, 5)       # final daily calculation
-WRAPUP_TIME = time(15, 8)      # catch-up + summary (after the daily job)
-POST_CLOSE_LIMIT = time(15, 30)  # intraday jobs never run after this
-
-# NEPSE trades Monday-Friday (2026 schedule). Override if the exchange changes it again.
-_DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")  # index = date.weekday()
-CRON_DAYS = os.getenv("SIGNAL_TRADING_DAYS", "mon,tue,wed,thu,fri").replace(" ", "").lower()
-TRADING_WEEKDAYS = frozenset(_DAY_NAMES.index(d) for d in CRON_DAYS.split(","))
-
-BATCH_SIZE = int(os.getenv("SIGNAL_BATCH_SIZE", "25"))          # symbols per transaction
-LOOKBACK = int(os.getenv("SIGNAL_LOOKBACK", "100"))             # candles of history per calc
-SETTLE_SECONDS = int(os.getenv("SIGNAL_SETTLE_SECONDS", "20"))  # wait for the candle writer
-RECENT_DAYS = int(os.getenv("SIGNAL_RECENT_DAYS", "14"))        # window to look for new candles
-DB_RETRIES = int(os.getenv("SIGNAL_DB_RETRIES", "3"))
-DB_RETRY_DELAY = float(os.getenv("SIGNAL_DB_RETRY_DELAY", "2"))
-# Hourly jobs are intentionally fixed at 12:00, 13:00, 14:00 and 15:00 NPT.
-# Candle alignment and first-hour pre-session inclusion must be verified against
-# source timestamps before enabling any aggregation/combination behavior.
-HOURLY_EXECUTION_HOURS = (12, 13, 14, 15)
-HOURLY_MINUTES = "0"
-PRESESSION_START = time.fromisoformat(os.getenv("SIGNAL_PRESESSION_START", "10:30"))
-SESSION_OPEN = time.fromisoformat(os.getenv("SIGNAL_SESSION_OPEN", "11:00"))
-# Optional market holidays, e.g. SIGNAL_HOLIDAYS=2026-10-20,2026-10-21
-HOLIDAYS: frozenset[date] = frozenset(
-    date.fromisoformat(d.strip()) for d in os.getenv("SIGNAL_HOLIDAYS", "").split(",") if d.strip()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bs4 import BeautifulSoup
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait, Select
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    TimeoutException,
+    StaleElementReferenceException,
 )
+from sqlalchemy import text
 
-_UPSERT_COLUMNS = ["candle_start", *INDICATOR_COLUMNS]
-_KEY_COLUMNS = ("stock_symbol", "timeframe")
+log = logging.getLogger("floorsheet")
 
 
-# ==========================================================================
-# 5b. Market calendar helpers
-# ==========================================================================
-def now_npt() -> datetime:
-    """Current time in Asia/Kathmandu (never relies on the server timezone)."""
+# ==============================================================
+# 1. SETTINGS
+# ==============================================================
+
+URL = "https://www.nepalstock.com/floor-sheet"
+
+# Browser / page
+HEADLESS = True                  # False = watch the browser
+PAGE_LOAD_TIMEOUT = 30
+MAX_RETRIES_PER_PAGE = 3
+ITEMS_PER_PAGE = "500"           # best effort; correctness does not depend on it
+EMPTY_PAGE_WAIT_SECONDS = 8      # how long to wait for rows after loading the page
+MAX_PAGES_PER_CYCLE = 400        # safety stop
+DOM_POLL_SECONDS = 0.2           # poll / settle interval while waiting for the table
+
+# Warm page: keep the page open and refresh it with its Filter button instead of driver.get()
+WARM_PAGE = True                 # False = full page load every cycle (the old behaviour)
+WARM_REFRESH_WAIT_SECONDS = 3    # how long to wait for the table to react to the Filter click
+WARM_MAX_ASOF_AGE_SECONDS = 90   # market hours: older "As of" banner after a warm refresh -> full reload
+WARM_FULL_RELOAD_EVERY = 30      # safety net: full reload after this many warm refreshes
+
+# Schedule (NPT)
+POLL_SECONDS = 60
+SCRAPE_SECOND = 3                # cycles are aligned to hh:mm:03, so a scrape runs ~3s after every 15m / 1h boundary
+MIN_CYCLE_GAP_SECONDS = 10       # never start two cycles closer than this when aligning
+BOUNDARY_SLACK_SECONDS = 20      # first scrape within this long after a 15m boundary belongs to the window that just closed
+START_BROWSER_BEFORE_OPEN_SECONDS = 60
+CLOSE_AT_HOUR, CLOSE_AT_MINUTE = 15, 5         # process exits here
+FINAL_WINDOWS_CLOSE_HOUR, FINAL_WINDOWS_CLOSE_MINUTE = 15, 3   # last windows close after 2+ post-close scrapes
+
+# Recovery
+IDLE_WAITS_SECONDS = (3, 5, 8)      # no new rows: re-check after 3s, 5s, 8s ...
+IDLE_FINAL_WAIT_SECONDS = 60        # ... then 1 minute; still nothing -> restart the browser and resume
+STALE_BANNER_SECONDS = 300          # warn when the page "As of" time is older than this
+CYCLE_BACKOFF_SECONDS = (2, 4, 8)   # 3 attempts per cycle
+GAP_SECONDS = 240                   # gap between good cycles that makes spanned windows 'partial'
+
+# Local storage
+LOCAL_DB_PATH = Path(__file__).with_name("floorsheet_local.db")
+RETENTION_DAYS = 3
+SQLITE_CHUNK = 400
+
+# Postgres
+PREVIOUS_CLOSE_LOOKBACK_DAYS = 10  # _PREVIOUS_CLOSES only looks this far back (raise it across long holidays)
+BULK_PAGE_SIZE = 1000              # rows per INSERT statement
+
+
+# ==============================================================
+# 2. TIME, CALENDAR & WINDOWS
+# ==============================================================
+
+NPT = ZoneInfo("Asia/Kathmandu")  # UTC+05:45
+
+MARKET_OPEN = dtime(11, 0)           # regular session; the 15m / 1h / 1d candle grid is anchored here
+MARKET_CLOSE = dtime(15, 0)
+PRE_SESSION_SLOTS = (dtime(10, 30), dtime(10, 45))   # pre-session scrape times (real trades)
+PRE_SESSION_RETRY_WAITS_SECONDS = (5, 10, 20)        # page still on the previous day right after a slot -> re-check
+PRE_BUCKET = "PRE"                   # fallback 15m label when pre-session slot cannot be determined
+# No weekday / holiday calendar: the contract numbers on the floorsheet say whether today trades. If the page
+# still lists only earlier days at this time and nothing of today is stored, there is no session today.
+NO_TRADE_DECISION = dtime(11, 5)
+# Market-day detection: read-only probes (nothing is stored) that look for a contract dated today.
+EARLY_DETECTION_END = dtime(10, 35)    # probes start at PRE_SESSION_SLOTS[0] (10:30); the early window ends here
+DETECTION_INTERVAL_SECONDS = 120       # probe every 2 min; after 10:35 only while today is provisional, until 11:00
+CONFIRM_RETRY_WAITS_SECONDS = PRE_SESSION_RETRY_WAITS_SECONDS   # 11:00 check found nothing / failed -> re-check (5s / 10s / 20s)
+
+# (name, minutes, trades column). 'bucket1d' is not a real column: the 1d window is the whole trade_date.
+ALL_TIMEFRAMES = (("15m", 15, "bucket15"), ("1h", 60, "bucket60"), ("1d", 240, "bucket1d"))
+TIMEFRAMES = ALL_TIMEFRAMES      # setting; --timeframes narrows it
+
+
+def parse_timeframes(arg: str) -> tuple[tuple[str, int, str], ...]:
+    """'15m,1h' -> the matching ALL_TIMEFRAMES entries. Unknown names are rejected."""
+    by_name = {t[0]: t for t in ALL_TIMEFRAMES}
+    names = [n.strip().lower() for n in arg.split(",") if n.strip()]
+    unknown = [n for n in names if n not in by_name]
+    if unknown or not names:
+        raise ValueError(f"unknown timeframe(s) {unknown or arg!r}; choose from {', '.join(by_name)}")
+    return tuple(by_name[n] for n in dict.fromkeys(names))
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def npt_now() -> datetime:
     return datetime.now(NPT)
 
 
-def is_trading_day(d: date) -> bool:
-    """A configured trading weekday and not a configured holiday."""
-    return d.weekday() in TRADING_WEEKDAYS and d not in HOLIDAYS
+def to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        raise ValueError("naive datetime; attach a timezone first")
+    return dt.astimezone(timezone.utc)
 
 
-# ==========================================================================
-# 6. Retry helpers for temporary database failures
-# ==========================================================================
-def _is_transient(exc: BaseException) -> bool:
-    if isinstance(exc, (OperationalError, InterfaceError)):
-        return True
-    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
+def at(day: date, t: dtime) -> datetime:
+    return datetime.combine(day, t, tzinfo=NPT)
 
 
-def retry_db(fn: Callable[[], T], label: str) -> T:
-    """Run ``fn`` retrying transient DB errors with exponential back-off."""
-    delay = DB_RETRY_DELAY
-    for attempt in range(1, DB_RETRIES + 1):
-        try:
-            return fn()
-        except SQLAlchemyError as exc:
-            if not _is_transient(exc) or attempt == DB_RETRIES:
-                raise
-            logger.warning("%s: transient DB error (attempt %d/%d): %s; retrying in %.1fs",
-                           label, attempt, DB_RETRIES, exc.__class__.__name__, delay)
-            time_module.sleep(delay)
-            delay *= 2
-    raise RuntimeError("unreachable")  # pragma: no cover
+def is_market_open(now: datetime | None = None) -> bool:
+    """Clock window only (11:00-15:00 NPT). Whether today trades at all is decided by the contract numbers."""
+    now = (now or npt_now()).astimezone(NPT)
+    return MARKET_OPEN <= now.time() < MARKET_CLOSE
 
 
-# ==========================================================================
-# 6b. Repository: atomic UPSERT into technical_indicators
-# ==========================================================================
-class IndicatorRepository:
-    """Writes the LATEST indicator row per (stock_symbol, timeframe).
-
-    * If a UNIQUE constraint / index on exactly (stock_symbol, timeframe) exists,
-      a single atomic ``INSERT ... ON CONFLICT DO UPDATE`` is used.
-    * If it does not exist, the schema is NOT modified. A safe fallback
-      (per-key advisory lock + UPDATE, then INSERT if nothing was updated) is
-      used and a warning with the recommended DDL is logged.
-    * Older data never overwrites newer data (``candle_start`` guard).
-    """
-
-    def __init__(self, bind=engine) -> None:
-        self.table = Table(INDICATOR_TABLE, MetaData(), autoload_with=bind)
-        missing = [c for c in (*_KEY_COLUMNS, *_UPSERT_COLUMNS, "created_at", "updated_at")
-                   if c not in self.table.c]
-        if missing:
-            raise RuntimeError(f"{INDICATOR_TABLE} is missing columns: {missing}")
-        self.conflict_cols = self._detect_conflict_target(bind)
-        if self.conflict_cols:
-            logger.info("UPSERT mode: ON CONFLICT %s", self.conflict_cols)
-        else:
-            logger.warning(
-                "No UNIQUE constraint on (stock_symbol, timeframe) in %s. Using the advisory-lock "
-                "UPDATE-then-INSERT fallback. RECOMMENDED (after removing duplicate rows): "
-                "ALTER TABLE %s ADD CONSTRAINT uq_%s_symbol_timeframe UNIQUE (stock_symbol, timeframe);",
-                INDICATOR_TABLE, INDICATOR_TABLE, INDICATOR_TABLE,
-            )
-
-    @staticmethod
-    def _detect_conflict_target(bind) -> Optional[tuple[str, ...]]:
-        insp = inspect(bind)
-        target = set(_KEY_COLUMNS)
-        candidates: list[set[str]] = []
-        candidates.append(set(insp.get_pk_constraint(INDICATOR_TABLE).get("constrained_columns") or []))
-        candidates += [set(u["column_names"]) for u in insp.get_unique_constraints(INDICATOR_TABLE)]
-        for idx in insp.get_indexes(INDICATOR_TABLE):
-            partial = (idx.get("dialect_options") or {}).get("postgresql_where")
-            if idx.get("unique") and not partial:
-                candidates.append({c for c in idx["column_names"] if c})
-        if any(c == target for c in candidates):
-            return _KEY_COLUMNS
-        if any(c == target | {"candle_start"} for c in candidates):
-            logger.warning(
-                "%s has UNIQUE(stock_symbol, timeframe, candle_start) only. ON CONFLICT on it would "
-                "create one row PER CANDLE, not one latest row, so it is deliberately not used.",
-                INDICATOR_TABLE)
+def contract_trade_date(contract_no: str) -> date | None:
+    """Trading date encoded in the first 8 digits of a NEPSE contract number (YYYYMMDD), or None when the
+    contract number is not a usable one: not ASCII digits, shorter than 8, or not a real calendar date.
+    '2026112704010654' -> date(2026, 11, 27)."""
+    if not isinstance(contract_no, str):
         return None
-
-    def upsert(self, session: Session, records: list[dict[str, Any]]) -> int:
-        """Upsert ``records`` (one per stock/timeframe) inside the caller's transaction."""
-        if not records:
-            return 0
-        now = datetime.now(timezone.utc)
-        t = self.table
-        if not getattr(t.c.candle_start.type, "timezone", False):
-            records = [{**r, "candle_start": _as_naive(r["candle_start"])} for r in records]
-        rows = [{**r, "created_at": now, "updated_at": now} for r in records]
-
-        if self.conflict_cols:
-            stmt = pg_insert(t).values(rows)
-            set_ = {c: stmt.excluded[c] for c in _UPSERT_COLUMNS}
-            set_["updated_at"] = stmt.excluded.updated_at
-            stmt = stmt.on_conflict_do_update(
-                index_elements=list(self.conflict_cols),
-                set_=set_,
-                where=t.c.candle_start <= stmt.excluded.candle_start,  # never go backwards
-            )
-            session.execute(stmt)
-            return len(rows)
-
-        for r in rows:  # fallback path
-            session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
-                {"k": f"{INDICATOR_TABLE}:{r['stock_symbol']}:{r['timeframe']}"},
-            )
-            values = {c: r[c] for c in _UPSERT_COLUMNS}
-            res = session.execute(
-                update(t)
-                .where(t.c.stock_symbol == r["stock_symbol"], t.c.timeframe == r["timeframe"],
-                       t.c.candle_start <= r["candle_start"])
-                .values(**values, updated_at=now)
-            )
-            if res.rowcount == 0:
-                exists = session.execute(
-                    select(t.c.stock_symbol).where(t.c.stock_symbol == r["stock_symbol"],
-                                                   t.c.timeframe == r["timeframe"]).limit(1)
-                ).first()
-                if exists is None:
-                    session.execute(insert(t).values(**r))
-                # else: a NEWER row already exists -> leave it untouched
-        return len(rows)
+    contract_no = contract_no.strip()
+    if len(contract_no) < 8 or not (contract_no.isascii() and contract_no.isdigit()):
+        return None
+    try:
+        d = date(int(contract_no[:4]), int(contract_no[4:6]), int(contract_no[6:8]))
+    except ValueError:
+        return None
+    return d if 2000 <= d.year <= 2100 else None
 
 
-_repo: Optional[IndicatorRepository] = None
-_repo_lock = threading.Lock()
+def contract_date_counts(rows: list[dict]) -> Counter:
+    """How many of these raw rows carry each contract date (rows with an unusable contract number are ignored)."""
+    c: Counter = Counter()
+    for r in rows:
+        d = contract_trade_date(r.get("contract_no", ""))
+        if d is not None:
+            c[d] += 1
+    return c
 
 
-def get_repo(force_new: bool = False) -> IndicatorRepository:
-    """Lazily build (and cache) the repository, retrying transient DB errors."""
-    global _repo
-    with _repo_lock:
-        if _repo is None or force_new:
-            _repo = retry_db(IndicatorRepository, "build repository")
-        return _repo
+class Phase(str, Enum):
+    """Where `now` sits in the daily NPT timetable."""
+    WAIT_PRE_SESSION = "wait_pre_session"       # before 10:30
+    PRE_SESSION_1 = "pre_session_1"             # 10:30 - 10:45
+    PRE_SESSION_2 = "pre_session_2"             # 10:45 - 11:00
+    REGULAR = "regular"                         # 11:00 - 15:00
+    FINALIZATION = "finalization"               # 15:00 - 15:05
+    DONE = "done"                               # 15:05 onwards
 
 
-# ==========================================================================
-# 7. Incremental processing (no scheduling, no maths)
-# ==========================================================================
+def schedule_phase(now: datetime) -> Phase:
+    now = now.astimezone(NPT)
+    t = now.time()
+    if t < PRE_SESSION_SLOTS[0]:
+        return Phase.WAIT_PRE_SESSION
+    if t < PRE_SESSION_SLOTS[1]:
+        return Phase.PRE_SESSION_1
+    if t < MARKET_OPEN:
+        return Phase.PRE_SESSION_2
+    if t < MARKET_CLOSE:
+        return Phase.REGULAR
+    if t < dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE):
+        return Phase.FINALIZATION
+    return Phase.DONE
+
+
+class MarketState(str, Enum):
+    NOT_STARTED = "not_started"                 # before the first trade of today / page not updated yet
+    PRE_SESSION = "pre_session_trades"          # new trades arrived before 11:00
+    REGULAR_SESSION = "regular_trades"          # new trades arrived 11:00 - 15:05
+    NO_NEW_TRADES = "no_new_trades"             # market open, today's data present, nothing new this cycle
+    PREVIOUS_DAY_DATA = "previous_day_data"     # the page still lists an earlier trading day
+    CLOSED = "closed"                           # after 15:05 with today's data
+
+
+def classify_market_state(now: datetime, page_dates: Counter, banner_date: date | None,
+                          new_rows: int, stored_today: int) -> MarketState:
+    """Combine ALL the evidence (clock, contract dates on the page, banner date, what was
+    new this cycle, what is already stored) into one state. 'No new rows' alone never means 'closed'."""
+    now = now.astimezone(NPT)
+    today = now.date()
+    t = now.time()
+    close = dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE)
+    if page_dates and today not in page_dates:
+        return MarketState.PREVIOUS_DAY_DATA            # also how a weekend / holiday shows up
+    if not page_dates and stored_today == 0:
+        # Empty / unreadable page and nothing stored: either the market has not produced a trade yet, or the
+        # banner shows an old day. Only the clock can say which.
+        if banner_date is not None and banner_date < today and t >= PRE_SESSION_SLOTS[0]:
+            return MarketState.PREVIOUS_DAY_DATA
+        return MarketState.NOT_STARTED if t < close else MarketState.CLOSED
+    if t >= close:
+        return MarketState.CLOSED
+    if new_rows > 0:
+        return MarketState.PRE_SESSION if t < MARKET_OPEN else MarketState.REGULAR_SESSION
+    if t < PRE_SESSION_SLOTS[0]:
+        return MarketState.NOT_STARTED
+    return MarketState.NO_NEW_TRADES
+
+
+class Probe(str, Enum):
+    """Result of ONE read-only market-day check of the floorsheet."""
+    TODAY_FOUND = "today_found"                 # a valid contract number dated today (NPT) is on the page
+    NO_TODAY = "no_contract_dated_today"        # page read fine: empty, or only earlier days' / invalid contracts
+    FAILED = "check_failed"                     # browser / network / website error: says NOTHING about trading
+
+
+class DayStatus(str, Enum):
+    """Market-day state of the current NPT date (reset every session)."""
+    UNKNOWN = "unknown"                         # nothing decided yet
+    PROVISIONAL = "provisional_trading_day"     # early probe saw today's contracts; the 11:00 check still decides
+    CONFIRMED = "confirmed_trading_day"         # the 11:00 check (or today's stored trades) confirmed it
+    NO_TRADING = "no_trading_data_day"          # confirmed: no contract dated today at 11:00
+
+
+def classify_probe(today: date, rows: list[dict]) -> Probe:
+    """Pure decision from the raw rows of a successfully loaded page. Reuses contract_date_counts /
+    contract_trade_date: invalid contract numbers are ignored, an empty list is NO_TODAY, and earlier days'
+    contracts never count as today."""
+    return Probe.TODAY_FOUND if today in contract_date_counts(rows or []) else Probe.NO_TODAY
+
+
+def trade_bucket(seen_at: datetime, trade_date: date, minutes: int) -> str:
+    """Bucket trades by scrape-time estimate.
+
+    Pre-session 10:30 and 10:45 scrapes get their own 15m buckets. For 1h,
+    pre-session trades are assigned to the first regular hourly bucket (11:00),
+    so that the 11:00-12:00 candle includes them. Rows first discovered at/after
+    11:00 but identified as pre-session have no reliable 15m slot and use PRE.
+    Daily aggregation always includes all trade-date rows.
+    """
+    seen_at = seen_at.astimezone(NPT)
+    if seen_at.date() == trade_date and seen_at < at(trade_date, MARKET_OPEN):
+        if minutes == 60:
+            return at(trade_date, MARKET_OPEN).isoformat()
+        if minutes == 15 and seen_at.time() >= PRE_SESSION_SLOTS[0]:
+            slot_index = int((seen_at - at(trade_date, PRE_SESSION_SLOTS[0])).total_seconds() // (15 * 60))
+            slot_index = max(0, min(slot_index, len(PRE_SESSION_SLOTS) - 1))
+            return at(trade_date, PRE_SESSION_SLOTS[slot_index]).isoformat()
+        return PRE_BUCKET
+    return bucket_start(seen_at, minutes).isoformat()
+
+
+def bucket_start(dt: datetime, minutes: int) -> datetime:
+    """Start of the 15m / 60m window containing dt. Times outside the session
+    are clamped into the first / last window of that day."""
+    dt = dt.astimezone(NPT)
+    open_dt = at(dt.date(), MARKET_OPEN)
+    close_dt = at(dt.date(), MARKET_CLOSE)
+    t = min(max(dt, open_dt), close_dt - timedelta(seconds=1))
+    index = int((t - open_dt).total_seconds() // (minutes * 60))
+    return open_dt + timedelta(minutes=index * minutes)
+
+
+def window_schedule(day: date, minutes: int) -> list[tuple[datetime, datetime]]:
+    open_dt = at(day, MARKET_OPEN)
+    count = 240 // minutes  # regular 4-hour session
+    regular = [
+        (open_dt + timedelta(minutes=i * minutes), open_dt + timedelta(minutes=(i + 1) * minutes))
+        for i in range(count)
+    ]
+    # Only 15m candles get the two pre-session windows. Hourly candle grid remains
+    # 11:00-12:00, 12:00-13:00, ... and daily is the whole trade date.
+    if minutes == 15:
+        pre = [
+            (at(day, slot), at(day, slot) + timedelta(minutes=15))
+            for slot in PRE_SESSION_SLOTS
+        ]
+        return pre + regular
+    return regular
+
+
+def next_session_start(now: datetime) -> datetime:
+    """First pre-session slot of tomorrow. Every calendar day is a candidate: a day without trades is found out
+    from the contract numbers inside run_session and costs one short wake-up."""
+    return at(now.date() + timedelta(days=1), PRE_SESSION_SLOTS[0])
+
+
+def boundary_stamp(loaded_at: datetime, last_ok: datetime | None) -> datetime:
+    """Time stamped on the NEW trades of a scrape. A floorsheet has no trade time, so a trade is stamped
+    with the scrape time - except for the first scrape right after a 15m boundary: its new trades
+    happened (almost all) in the minute BEFORE the boundary, so they are stamped 1s before it and land
+    in the window that just closed."""
+    open_dt = at(loaded_at.date(), MARKET_OPEN)
+    k = int((loaded_at - open_dt).total_seconds() // 900)
+    if k == 0:
+        # First scrape at the 11:00 open: whatever is new since the last pre-session scrape (10:45) happened
+        # BEFORE 11:00 -> stamp 1s before the open so it gets the PRE bucket, not the 11:00 candle.
+        on_time = (loaded_at - open_dt).total_seconds() <= BOUNDARY_SLACK_SECONDS
+        if on_time and (last_ok is None or last_ok < open_dt):
+            return open_dt - timedelta(seconds=1)
+        return loaded_at
+    if k < 1 or k > 16:
+        return loaded_at
+    boundary = open_dt + timedelta(minutes=15 * k)
+    if (loaded_at - boundary).total_seconds() > BOUNDARY_SLACK_SECONDS:
+        return loaded_at
+    if last_ok is not None and last_ok >= boundary:
+        return loaded_at                # not the first scrape after the boundary
+    return boundary - timedelta(seconds=1)
+
+
+def next_cycle_slot(started: datetime) -> datetime:
+    """Next hh:mm:SCRAPE_SECOND at least MIN_CYCLE_GAP_SECONDS after `started` (already past -> run now)."""
+    slot = started.replace(second=SCRAPE_SECOND, microsecond=0)
+    while slot < started + timedelta(seconds=MIN_CYCLE_GAP_SECONDS):
+        slot += timedelta(minutes=1)
+    return slot
+
+
+# ==============================================================
+# 3. MODELS
+# ==============================================================
+
+class ProviderError(Exception):
+    """The floorsheet page could not be loaded or understood."""
+
+
+@dataclass(frozen=True)
+class TradeRow:
+    contract_no: str
+    sn: int             # SN column of the floorsheet (informational)
+    ord: int            # int(contract_no): orders trades inside a day
+    symbol: str
+    buyer: str
+    seller: str
+    qty: int
+    rate_c: int         # rate in paisa (exact integer arithmetic)
+    amount_c: int
+
+
 @dataclass
-class TimeframeResult:
-    timeframe: str
-    candidates: int = 0       # symbols with a completed candle in the recent window
-    pending: int = 0          # symbols whose latest completed candle is new
-    upserted: int = 0
-    insufficient: int = 0     # not enough history for any indicator yet
-    calc_failures: int = 0
-    failed_batches: int = 0
-    inserted: int = 0
-    updated: int = 0
+class ScrapeResult:
+    asof: datetime | None = None       # page "As of" time (NPT)
+    loaded_at: datetime | None = None  # when the page snapshot was read (NPT)
+    rows: list[dict] = field(default_factory=list)   # NEW raw rows only
+    pages: int = 0
+    direction: str = ""                # 'desc' (newest first) / 'asc' / 'single'
+    note: str = ""                     # why there are no rows, when relevant
+    page_dates: Counter = field(default_factory=Counter)   # contract-number dates seen on page 1
 
 
-_INSUFFICIENT: set[tuple[str, str, pd.Timestamp]] = set()
-_RUN_LOCK = threading.Lock()  # serialises cycles even if invoked from several threads
+# ==============================================================
+# 4. LOCAL STORE (SQLite)
+# ==============================================================
 
+class LocalStore:
+    """Local, restart-safe state: the trades seen today, which of them are
+    already pushed to Postgres, which windows are closed / partial."""
 
-def find_latest_completed(session: Session, timeframe: str, as_of: datetime) -> dict[str, pd.Timestamp]:
-    """Latest COMPLETED candle_start for EVERY symbol of one timeframe, however old.
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.con = self._connect_checked()
+        self._create_schema()
 
-    Candles older than one timeframe length are certainly complete and are
-    aggregated in SQL; only the newest few rows are checked in Python.
-    """
-    cut = _db_param(session, as_of - _TIMEFRAME_LENGTH[timeframe].to_pytimedelta())
-    params = {"tf": timeframe, "cut": cut, "as_of": _db_param(session, as_of)}
-    old = session.execute(
-        text(f"SELECT stock_symbol, MAX(candle_start) FROM {CANDLE_TABLE} "
-             "WHERE timeframe = :tf AND candle_start <= :cut AND close > 0 GROUP BY stock_symbol"),
-        params).all()
-    latest = {sym: _utc(ts) for sym, ts in old if sym}
-    new = session.execute(
-        text(f"SELECT stock_symbol, candle_start FROM {CANDLE_TABLE} WHERE timeframe = :tf "
-             "AND candle_start > :cut AND candle_start <= :as_of AND close > 0"), params).all()
-    if new:
-        df = pd.DataFrame(new, columns=["stock_symbol", "candle_start"])
-        df["candle_start"] = _utc_series(df["candle_start"])
-        done = filter_completed_candles(df, timeframe, as_of)
-        for sym, ts in done.groupby("stock_symbol")["candle_start"].max().items():
-            latest[sym] = max(ts, latest.get(sym, ts))
-    return latest
+    def _connect_checked(self) -> sqlite3.Connection:
+        """Open SQLite safely; quarantine a malformed local cache and start fresh.
 
-
-def get_processed_candles(session: Session, timeframe: str) -> dict[str, pd.Timestamp]:
-    """candle_start already stored in technical_indicators per symbol."""
-    rows = session.execute(
-        text(f"SELECT stock_symbol, MAX(candle_start) FROM {INDICATOR_TABLE} "
-             "WHERE timeframe = :tf GROUP BY stock_symbol"),
-        {"tf": timeframe},
-    ).all()
-    return {sym: _utc(ts) for sym, ts in rows if ts is not None}
-
-
-def _clean_number(v: Any) -> Optional[float]:
-    if v is None:
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return None if (math.isnan(f) or math.isinf(f)) else round(f, 8)
-
-
-def _to_record(row: pd.Series) -> dict[str, Any]:
-    rec: dict[str, Any] = {
-        "stock_symbol": row["stock_symbol"],
-        "timeframe": row["timeframe"],
-        "candle_start": pd.Timestamp(row["candle_start"]).to_pydatetime(),
-    }
-    for col in INDICATOR_COLUMNS:
-        rec[col] = _clean_number(row[col])
-    return rec
-
-
-def _chunks(items: Sequence[str], size: int) -> Iterable[Sequence[str]]:
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
-
-
-def _process_batch(repo: IndicatorRepository, timeframe: str, symbols: Sequence[str],
-                   as_of: datetime, res: TimeframeResult, processed: dict[str, pd.Timestamp]) -> None:
-    """Calculate + upsert one batch in ONE transaction (all-or-nothing)."""
-    with SessionLocal() as session:
+        The corrupt database is preserved (with WAL/SHM sidecars if present) for
+        later forensic/recovery attempts. This local DB is a cache; PostgreSQL is
+        the durable store. Never silently delete the damaged file.
+        """
+        con = sqlite3.connect(str(self.path), timeout=30)
+        con.execute("PRAGMA busy_timeout=30000")
         try:
-            records: list[dict[str, Any]] = []
-            failures = insufficient = 0
-            candles = get_candles_batch(session, symbols, timeframe, LOOKBACK, as_of)
-            for sym in symbols:
+            result = con.execute("PRAGMA quick_check").fetchone()
+            if result and result[0] == "ok":
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("PRAGMA synchronous=FULL")
+                con.execute("PRAGMA temp_store=MEMORY")
+                return con
+            detail = result[0] if result else "quick_check returned no result"
+        except sqlite3.DatabaseError as exc:
+            detail = str(exc)
+        con.close()
+        self._quarantine_corrupt_files(detail)
+        con = sqlite3.connect(str(self.path), timeout=30)
+        con.execute("PRAGMA busy_timeout=30000")
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=FULL")
+        con.execute("PRAGMA temp_store=MEMORY")
+        return con
+
+    def _quarantine_corrupt_files(self, reason: str) -> None:
+        """Rename corrupt SQLite files rather than deleting them."""
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        log.error("SQLite integrity check failed (%s). Quarantining local DB and rebuilding cache.", reason)
+        for suffix in ("", "-wal", "-shm"):
+            source = Path(str(self.path) + suffix)
+            if source.exists():
+                target = Path(str(self.path) + f".corrupt_{stamp}" + suffix)
                 try:
-                    out = calculate_for_symbol_timeframe(
-                        session, sym, timeframe, LOOKBACK, as_of, tail=1,
-                        raw=candles.get(sym, pd.DataFrame(columns=CANDLE_COLUMNS)))
-                    if out.empty:
-                        continue
-                    rec = _to_record(out.iloc[-1])
-                except SQLAlchemyError:
-                    raise
-                except Exception:  # noqa: BLE001 - a bad series must not stop the batch
-                    logger.exception("Calculation failed for %s %s", sym, timeframe)
-                    failures += 1
-                    continue
-                if all(rec[c] is None for c in INDICATOR_COLUMNS):
-                    logger.debug("%s %s skipped: insufficient history", sym, timeframe)
-                    _INSUFFICIENT.add((sym, timeframe, pd.Timestamp(rec["candle_start"])))
-                    insufficient += 1
-                    continue
-                logger.debug("%s %s calculated for %s", sym, timeframe, rec["candle_start"])
-                records.append(rec)
-            written = repo.upsert(session, records)
-            session.commit()
-        except Exception:
-            session.rollback()  # no partial writes
-            raise
-    updated = sum(r["stock_symbol"] in processed for r in records)
-    res.upserted += written
-    res.updated += updated
-    res.inserted += len(records) - updated
-    res.calc_failures += failures
-    res.insufficient += insufficient
+                    os.replace(source, target)
+                    log.warning("Preserved damaged SQLite file: %s", target)
+                except OSError as exc:
+                    log.exception("Could not quarantine %s: %s", source, exc)
+                    raise RuntimeError(f"Unable to preserve corrupted SQLite file {source}; stopping safely") from exc
 
+    def _create_schema(self) -> None:
+        self.con.executescript("""
+            CREATE TABLE IF NOT EXISTS trades (
+                trade_date   TEXT    NOT NULL,
+                contract_no  TEXT    NOT NULL,
+                ord          INTEGER NOT NULL,
+                sn           INTEGER NOT NULL DEFAULT 0,
+                symbol       TEXT    NOT NULL,
+                buyer        TEXT    NOT NULL,
+                seller       TEXT    NOT NULL,
+                qty          INTEGER NOT NULL,
+                rate_c       INTEGER NOT NULL,
+                amount_c     INTEGER NOT NULL,
+                seen_at      TEXT    NOT NULL,
+                bucket15     TEXT    NOT NULL,
+                bucket60     TEXT    NOT NULL,
+                daily_synced INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (trade_date, contract_no)
+            );
+            CREATE INDEX IF NOT EXISTS ix_trades_symbol ON trades (trade_date, symbol);
+            CREATE INDEX IF NOT EXISTS ix_trades_b15 ON trades (bucket15);
+            CREATE INDEX IF NOT EXISTS ix_trades_b60 ON trades (bucket60);
+            CREATE INDEX IF NOT EXISTS ix_trades_unsynced ON trades (trade_date, symbol) WHERE daily_synced = 0;
+            CREATE INDEX IF NOT EXISTS ix_trades_sym_ord ON trades (trade_date, symbol, ord);
+            CREATE TABLE IF NOT EXISTS closed_windows (
+                timeframe TEXT NOT NULL, bucket_start TEXT NOT NULL,
+                PRIMARY KEY (timeframe, bucket_start)
+            );
+            CREATE TABLE IF NOT EXISTS partial_windows (
+                timeframe TEXT NOT NULL, bucket_start TEXT NOT NULL,
+                PRIMARY KEY (timeframe, bucket_start)
+            );
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        if "sn" not in {r[1] for r in self.con.execute("PRAGMA table_info(trades)")}:
+            self.con.execute("ALTER TABLE trades ADD COLUMN sn INTEGER NOT NULL DEFAULT 0")
+        self.con.commit()
 
-def process_timeframe(timeframe: str, as_of: datetime, recompute: bool = False) -> TimeframeResult:
-    """Process every stock for one timeframe.
+    # ---- trades ---------------------------------------------------------
+    def seen_contracts(self, trade_date: date) -> set[str]:
+        cur = self.con.execute("SELECT contract_no FROM trades WHERE trade_date = ?", (trade_date.isoformat(),))
+        return {r[0] for r in cur}
 
-    By default only symbols with a new completed candle are processed.
-    ``recompute`` redoes all of them (picks up corrected / backfilled candles).
-    """
-    result = TimeframeResult(timeframe)
-    repo = get_repo()
+    def previous_overlap(self, trade_date: date, contract_nos: list[str]) -> int:
+        """How many of these contract numbers already exist on EARLIER dates."""
+        total = 0
+        for i in range(0, len(contract_nos), SQLITE_CHUNK):
+            chunk = contract_nos[i : i + SQLITE_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            total += self.con.execute(
+                f"SELECT COUNT(*) FROM trades WHERE trade_date < ? AND contract_no IN ({marks})",
+                (trade_date.isoformat(), *chunk),
+            ).fetchone()[0]
+        return total
 
-    def scan() -> tuple[dict[str, pd.Timestamp], dict[str, pd.Timestamp]]:
-        with SessionLocal() as s:
-            return find_latest_completed(s, timeframe, as_of), get_processed_candles(s, timeframe)
+    def insert_trades(self, trade_date: date, seen_at: datetime, rows: list[TradeRow]) -> int:
+        b15 = trade_bucket(seen_at, trade_date, 15)      # 'PRE' for pre-session trades
+        b60 = trade_bucket(seen_at, trade_date, 60)
+        # Contract numbers are sequential in time. A trade discovered late (missed scrape, verify_day) whose
+        # number is LOWER than a stored pre-session trade happened before it -> it is pre-session too.
+        pre_max = self.con.execute("SELECT MAX(ord) FROM trades WHERE trade_date = ? AND bucket15 = ?",
+                                   (trade_date.isoformat(), PRE_BUCKET)).fetchone()[0]
+        before = self.con.total_changes
+        self.con.executemany(
+            "INSERT OR IGNORE INTO trades (trade_date, contract_no, ord, sn, symbol, buyer, seller, qty, "
+            "rate_c, amount_c, seen_at, bucket15, bucket60) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (trade_date.isoformat(), r.contract_no, r.ord, r.sn, r.symbol, r.buyer, r.seller, r.qty,
+                 r.rate_c, r.amount_c, seen_at.isoformat(),
+                 *((PRE_BUCKET, at(trade_date, MARKET_OPEN).isoformat()) if pre_max is not None and r.ord < pre_max else (b15, b60)))
+                for r in rows
+            ],
+        )
+        self.con.commit()
+        return self.con.total_changes - before
 
-    latest, processed = retry_db(scan, f"scan {timeframe}")
-    result.candidates = len(latest)
-    pending = sorted(
-        sym for sym, ts in latest.items()
-        if recompute or ((sym not in processed or processed[sym] < ts)
-                         and (sym, timeframe, ts) not in _INSUFFICIENT)
-    )
-    result.pending = len(pending)
-    if not pending:
-        logger.info("[%s] no new completed candles (symbols=%d)", timeframe, result.candidates)
-        return result
+    def dates_with_trades(self) -> list[date]:
+        cur = self.con.execute("SELECT DISTINCT trade_date FROM trades ORDER BY trade_date")
+        return [date.fromisoformat(r[0]) for r in cur]
 
-    def run(batch: Sequence[str]) -> None:
-        retry_db(lambda: _process_batch(repo, timeframe, batch, as_of, result, processed),
-                 f"batch {timeframe}[{batch[0]}..{batch[-1]}]")
+    def last_rates_before(self, trade_date: date, before_iso: str) -> dict[str, int]:
+        """Last traded rate (paisa) per symbol among trades first seen before `before_iso`."""
+        cur = self.con.execute(
+            """WITH t AS (SELECT symbol, rate_c,
+                                 ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord DESC) AS d
+                          FROM trades WHERE trade_date = ? AND seen_at < ?)
+               SELECT symbol, rate_c FROM t WHERE d = 1""",
+            (trade_date.isoformat(), before_iso),
+        )
+        return {s: r for s, r in cur}
 
-    for batch in _chunks(pending, BATCH_SIZE):
-        try:
-            run(batch)
-        except Exception as exc:  # noqa: BLE001 - one failed batch must not stop the cycle
-            logger.exception("[%s] batch %s..%s rolled back", timeframe, batch[0], batch[-1])
-            if _is_transient(exc):
-                result.failed_batches += 1  # DB unavailable: next cycle picks these up
-                continue
-            for sym in batch:  # isolate the bad symbol so the others are still saved
-                try:
-                    run([sym])
-                except Exception:  # noqa: BLE001
-                    result.calc_failures += 1
-                    logger.exception("[%s] FAILED symbol %s", timeframe, sym)
-    return result
+    def last_contract(self, trade_date: date) -> tuple[str, int] | None:
+        """(contract_no, sn) of the newest stored trade of that day: the resume point."""
+        return self.con.execute(
+            "SELECT contract_no, sn FROM trades WHERE trade_date = ? ORDER BY ord DESC LIMIT 1",
+            (trade_date.isoformat(),),
+        ).fetchone()
 
+    # ---- daily (market_snapshot) -----------------------------------------
+    def unsynced_dates(self) -> list[date]:
+        cur = self.con.execute("SELECT DISTINCT trade_date FROM trades WHERE daily_synced = 0 ORDER BY trade_date")
+        return [date.fromisoformat(r[0]) for r in cur]
 
-def run_cycle(timeframes: Sequence[str], as_of: Optional[datetime] = None,
-              force: bool = False, recompute: bool = False) -> list[TimeframeResult]:
-    """Run one processing cycle for the given timeframes (serialised, trading-day gated)."""
-    as_of = as_of or now_npt()
-    if not force and not is_trading_day(as_of.astimezone(NPT).date()):
-        logger.info("Skipping %s: %s is not a trading day", list(timeframes), as_of.date())
-        return []
-    results: list[TimeframeResult] = []
-    with _RUN_LOCK:
-        for tf in timeframes:
-            started = time_module.monotonic()
-            try:
-                r = process_timeframe(tf, as_of, recompute)
-            except Exception:  # noqa: BLE001 - one timeframe must not block the others
-                logger.exception("[%s] timeframe failed", tf)
-                r = TimeframeResult(tf, failed_batches=1)
-            results.append(r)
-            logger.info(
-                "[%s] as_of=%s symbols=%d pending=%d inserted=%d updated=%d insufficient=%d "
-                "calc_failures=%d failed_batches=%d (%.1fs)",
-                tf, as_of.strftime("%Y-%m-%d %H:%M:%S%z"), r.candidates, r.pending, r.inserted,
-                r.updated, r.insufficient, r.calc_failures, r.failed_batches,
-                time_module.monotonic() - started)
-    return results
+    def unsynced_symbols(self, trade_date: date) -> list[str]:
+        cur = self.con.execute(
+            "SELECT DISTINCT symbol FROM trades WHERE trade_date = ? AND daily_synced = 0",
+            (trade_date.isoformat(),),
+        )
+        return [r[0] for r in cur]
 
+    # Ordering of a day's trades: pre-session trades come first, then regular ones, each by contract number.
+    # => open = first pre-session trade when there is one; latest price = last regular trade.
+    _RANK = f"CASE WHEN bucket15 = '{PRE_BUCKET}' THEN 0 ELSE 1 END"
 
-# ==========================================================================
-# 8. Scheduler jobs (thin wrappers around run_cycle)
-# ==========================================================================
-def _logged(name: str):
-    """Log start/end of a job and swallow errors so the scheduler keeps running."""
-    def deco(fn: Callable[[], None]) -> Callable[[], None]:
-        def wrapper() -> None:
-            logger.info("JOB START %s", name)
-            t0 = time_module.monotonic()
-            try:
-                fn()
-                logger.info("JOB OK    %s (%.1fs)", name, time_module.monotonic() - t0)
-            except Exception:  # noqa: BLE001
-                logger.exception("JOB FAIL  %s", name)
-        wrapper.__name__ = fn.__name__
-        return wrapper
-    return deco
-
-
-def _in_intraday_window(now: datetime) -> bool:
-    return OPEN_TIME <= now.time() <= POST_CLOSE_LIMIT
-
-
-@_logged("initialize_session")
-def job_initialize() -> None:
-    """10:30: health-check DB, verify schema, (re)detect UPSERT strategy, reset state."""
-    for attempt in range(1, DB_RETRIES + 1):
-        if check_database_connection():
-            break
-        logger.warning("Initialisation: database unreachable (attempt %d/%d)", attempt, DB_RETRIES)
-        time_module.sleep(DB_RETRY_DELAY * attempt)
-    else:
-        raise RuntimeError("Database unreachable at initialisation")
-    with SessionLocal() as s:
-        problems = verify_schema(s)
-    if problems:
-        raise RuntimeError(f"Schema problems: {problems}")
-    _INSUFFICIENT.clear()
-    get_repo(force_new=True)
-    logger.info("Session initialised for %s", now_npt().date())
-
-
-@_logged("process_15m")
-def job_15m() -> None:
-    if _in_intraday_window(now_npt()):
-        run_cycle(["15m"])
-
-
-@_logged("process_1h")
-def job_1h() -> None:
-    if _in_intraday_window(now_npt()):
-        run_cycle(["1h"])
-
-
-@_logged("process_daily")
-def job_daily() -> None:
-    run_cycle(DAILY_JOB_TIMEFRAMES)
-
-
-@_logged("market_wrapup")
-def job_wrapup() -> None:
-    """Recompute every timeframe (catches late or corrected candles), then summarise."""
-    if not is_trading_day(now_npt().date()):
-        return
-    results = run_cycle(list(TIMEFRAMES), recompute=True)
-    failed = sum(r.failed_batches + r.calc_failures for r in results)
-    logger.log(logging.ERROR if failed else logging.INFO,
-               "FINAL DAILY RUN finished with %d failure(s)", failed)
-    with SessionLocal() as s:
-        rows = s.execute(text(
-            f"SELECT timeframe, COUNT(*), MAX(candle_start) FROM {INDICATOR_TABLE} GROUP BY timeframe ORDER BY 1"
-        )).all()
-    for tf, n, latest in rows:
-        logger.info("WRAP-UP %s: %d symbols stored, newest candle_start=%s", tf, n,
-                    _utc(latest).tz_convert(NPT) if latest is not None else None)
-
-
-@_logged("startup_catchup")
-def job_startup_catchup() -> None:
-    """On every start (any day or hour): process completed candles missed while down."""
-    run_cycle(list(TIMEFRAMES), force=True)
-
-
-# ==========================================================================
-# 8b. Scheduler construction (APScheduler)
-# ==========================================================================
-def build_scheduler():
-    """Create the BlockingScheduler. Jobs: coalesced, single instance, single worker thread
-    (so cycles queue instead of overlapping), 5-minute misfire grace for late wake-ups."""
-    from apscheduler.executors.pool import ThreadPoolExecutor
-    from apscheduler.schedulers.blocking import BlockingScheduler
-    from apscheduler.triggers.combining import OrTrigger
-    from apscheduler.triggers.cron import CronTrigger
-
-    sched = BlockingScheduler(
-        timezone=MARKET_TZ,
-        executors={"default": ThreadPoolExecutor(1)},
-        job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
-    )
-
-    def cron(**kw) -> CronTrigger:
-        return CronTrigger(day_of_week=CRON_DAYS, timezone=MARKET_TZ, **kw)
-
-    s = SETTLE_SECONDS
-    sched.add_job(job_initialize, cron(hour=INIT_TIME.hour, minute=INIT_TIME.minute, second=0),
-                  id="initialize_session", replace_existing=True)
-    sched.add_job(  # 11:15, 11:30, 11:45, 12:00 ... 15:00
-        job_15m,
-        OrTrigger([cron(hour=11, minute="15,30,45", second=s),
-                   cron(hour="12-14", minute="0,15,30,45", second=s),
-                   cron(hour=15, minute=0, second=s)]),
-        id="process_15m", replace_existing=True)
-    sched.add_job(job_1h, cron(hour="12,13,14,15", minute=HOURLY_MINUTES, second=s),
-                  id="process_1h", replace_existing=True)
-    sched.add_job(job_daily, cron(hour=DAILY_TIME.hour, minute=DAILY_TIME.minute, second=s),
-                  id="process_daily", replace_existing=True)
-    sched.add_job(job_wrapup, cron(hour=WRAPUP_TIME.hour,
-                                   minute=f"{WRAPUP_TIME.minute},{POST_CLOSE_LIMIT.minute}", second=0),
-                  id="market_wrapup", replace_existing=True)
-    return sched
-
-
-def run_scheduler() -> int:
-    logger.info("Starting signal engine: tz=%s days=%s holidays=%d tables=%s->%s",
-                MARKET_TZ, CRON_DAYS, len(HOLIDAYS), CANDLE_TABLE, INDICATOR_TABLE)
-    for attempt in range(1, 6):  # tolerate a DB that is still starting up
-        if check_database_connection():
-            break
-        logger.warning("Database unreachable (attempt %d/5)", attempt)
-        time_module.sleep(5 * attempt)
-    else:
-        logger.error("Database unreachable; exiting")
-        return 1
-    logger.info("Database connection OK")
-
-    job_initialize()
-    job_startup_catchup()
-    sched = build_scheduler()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: sched.shutdown(wait=False))
-    for job in sched.get_jobs():
-        logger.info("Scheduled job %-18s trigger=%s", job.id, job.trigger)
-    try:
-        sched.start()
-    finally:
-        close_database_connection()
-        logger.info("Scheduler stopped")
-    return 0
-
-
-def data_quality_report(session: Session) -> dict[str, Any]:
-    """Read-only source candle quality checks; report issues without modifying data."""
-    checks = {
-        "duplicate_source_keys": f"""SELECT COUNT(*) FROM (
-            SELECT stock_symbol, timeframe, candle_start
-            FROM {CANDLE_TABLE} GROUP BY 1,2,3 HAVING COUNT(*) > 1) q""",
-        "invalid_prices": f"""SELECT COUNT(*) FROM {CANDLE_TABLE}
-            WHERE open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL
-              OR open <= 0 OR high <= 0 OR low <= 0 OR close <= 0""",
-        "negative_or_missing_volume": f"""SELECT COUNT(*) FROM {CANDLE_TABLE}
-            WHERE volume IS NULL OR volume < 0""",
-        "invalid_ohlc": f"""SELECT COUNT(*) FROM {CANDLE_TABLE}
-            WHERE high IS NULL OR low IS NULL OR open IS NULL OR close IS NULL
-              OR high < GREATEST(open, close, low)
-              OR low > LEAST(open, close, high)""",
-        "future_candles": f"""SELECT COUNT(*) FROM {CANDLE_TABLE}
-            WHERE candle_start > :now""",
-    }
-    out: dict[str, Any] = {}
-    now = _db_param(session, now_npt())
-    for key, sql in checks.items():
-        out[key] = session.execute(text(sql), {"now": now}).scalar()
-    out["by_series"] = session.execute(text(f"""SELECT stock_symbol, timeframe,
-        COUNT(*) AS candles, MIN(candle_start) AS first_candle, MAX(candle_start) AS latest
-        FROM {CANDLE_TABLE} GROUP BY 1,2 ORDER BY 1,2""")).all()
-    # Interval gaps are listed for investigation only; the engine never fills them.
-    out["duplicate_timestamps"] = session.execute(text(f"""SELECT stock_symbol, timeframe,
-        candle_start, COUNT(*) AS rows FROM {CANDLE_TABLE}
-        GROUP BY 1,2,3 HAVING COUNT(*) > 1 ORDER BY 4 DESC LIMIT 100""")).all()
-    out["interval_gaps"] = session.execute(text(f"""WITH ordered AS (
-        SELECT stock_symbol, timeframe, candle_start,
-               LAG(candle_start) OVER (PARTITION BY stock_symbol,timeframe ORDER BY candle_start) prev
-        FROM {CANDLE_TABLE})
-        SELECT stock_symbol,timeframe,prev,candle_start FROM ordered
-        WHERE prev IS NOT NULL AND candle_start-prev > CASE timeframe
-          WHEN '15m' THEN interval '15 minutes'
-          WHEN '1h' THEN interval '1 hour'
-          WHEN '1day' THEN interval '1 day'
-          WHEN '1d' THEN interval '1 day' ELSE interval '0' END
-        ORDER BY candle_start DESC LIMIT 100""")).all()
-    return out
-
-
-def print_quality_report(session: Session) -> None:
-    report = data_quality_report(session)
-    print("Source candle quality checks (read-only):")
-    for key, value in report.items():
-        if key != "by_series":
-            print(f"  {key}: {value}")
-    print("Series history:")
-    for row in report["by_series"]:
-        print(" ", row)
-
-
-# ==========================================================================
-# 9. Diagnostics + CLI
-# ==========================================================================
-def diagnose() -> None:
-    """Confirm timestamp storage, candle alignment and the UPSERT constraint."""
-    with SessionLocal() as s:
-        print("DB session timezone:", s.execute(text("SHOW TIMEZONE")).scalar())
-        col = s.execute(text(
-            "SELECT data_type FROM information_schema.columns "
-            "WHERE table_name = :t AND column_name = 'candle_start'"), {"t": CANDLE_TABLE}).scalar()
-        print(f"{CANDLE_TABLE}.candle_start type:", col)
-        print("Schema problems:", verify_schema(s) or "none")
-        print("Timeframes in table:", s.execute(text(
-            f"SELECT DISTINCT timeframe FROM {CANDLE_TABLE} ORDER BY 1")).scalars().all(),
-            "| supported:", list(TIMEFRAMES))
-        print(f"\nCandle start times in the last {RECENT_DAYS} days (Asia/Kathmandu):")
-        since = _db_param(s, now_npt() - timedelta(days=RECENT_DAYS))
-        rows = s.execute(text(
-            f"SELECT timeframe, candle_start FROM {CANDLE_TABLE} WHERE candle_start > :since"),
-            {"since": since}).all()
-        seen: dict[tuple[str, str], int] = {}
-        for tf, ts in rows:
-            key = (tf, _utc(ts).tz_convert(NPT).strftime("%H:%M"))
-            seen[key] = seen.get(key, 0) + 1
-        for (tf, t), n in sorted(seen.items()):
-            print(f"  {tf:>5} {t}  x{n}")
-    repo = IndicatorRepository()
-    print("\nUPSERT target:", repo.conflict_cols or "NONE (fallback mode; see warning above)")
-    print("Today is a trading day:", is_trading_day(now_npt().date()))
-
-
-# ==========================================================================
-# 10. Built-in test suite (--test)
-# ==========================================================================
-def run_tests() -> bool:
-    """Unit tests (no database) plus PostgreSQL tests when TEST_DATABASE_URL is set.
-
-    The PostgreSQL tests use a DISPOSABLE database: they create and drop their own
-    schema. Their table DDL is assumed; adjust it to match your real schema.
-    """
-    import statistics
-    import unittest
-    import uuid
-    from unittest.mock import MagicMock, patch
-
-    sc = sys.modules[__name__]
-    URL = os.getenv("TEST_DATABASE_URL")
-    IND = INDICATOR_COLUMNS
-
-    # ---- independent reference implementations (plain Python) -----------------
-    def ref_ema(x, n):
-        out = [None] * len(x)
-        if len(x) >= n:
-            out[n - 1] = sum(x[:n]) / n
-            for i in range(n, len(x)):
-                out[i] = out[i - 1] + 2 / (n + 1) * (x[i] - out[i - 1])
+    def daily_aggregates(self, trade_date: date, symbols: list[str]) -> dict[str, dict]:
+        """Whole-day figures per symbol: open (first trade), ltp (last trade),
+        high, low, volume, amount. Computed from ALL of that day's trades."""
+        out: dict[str, dict] = {}
+        for i in range(0, len(symbols), SQLITE_CHUNK):
+            chunk = symbols[i : i + SQLITE_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            cur = self.con.execute(
+                f"""WITH t AS (
+                        SELECT symbol, rate_c, qty, amount_c, seen_at,
+                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} ASC,  ord ASC)  AS a,
+                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} DESC, ord DESC) AS d
+                        FROM trades WHERE trade_date = ? AND symbol IN ({marks}))
+                    SELECT symbol,
+                           MAX(CASE WHEN a = 1 THEN rate_c END),
+                           MAX(CASE WHEN d = 1 THEN rate_c END),
+                           MAX(rate_c), MIN(rate_c), SUM(qty), SUM(amount_c), COUNT(*),
+                           MAX(seen_at)
+                    FROM t GROUP BY symbol""",
+                (trade_date.isoformat(), *chunk),
+            )
+            for sym, o, last, hi, lo, vol, amt, cnt, seen in cur:
+                out[sym] = {"open_c": o, "ltp_c": last, "high_c": hi, "low_c": lo, "volume": vol, "amount_c": amt,
+                            "transactions": cnt, "last_seen": datetime.fromisoformat(seen)}
         return out
 
+    def mark_synced(self, trade_date: date, symbols: list[str]) -> None:
+        for i in range(0, len(symbols), SQLITE_CHUNK):
+            chunk = symbols[i : i + SQLITE_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            self.con.execute(
+                f"UPDATE trades SET daily_synced = 1 WHERE trade_date = ? AND symbol IN ({marks})",
+                (trade_date.isoformat(), *chunk),
+            )
+        self.con.commit()
 
-    def ref_rsi(x, n=14):
-        out = [None] * len(x)
-        d = [b - a for a, b in zip(x, x[1:])]
-        if len(d) < n:
-            return out
-        g = sum(max(v, 0) for v in d[:n]) / n
-        l = sum(max(-v, 0) for v in d[:n]) / n
-        for i in range(n, len(x)):
-            if i > n:
-                g = (g * (n - 1) + max(d[i - 1], 0)) / n
-                l = (l * (n - 1) + max(-d[i - 1], 0)) / n
-            out[i] = 100 * g / (g + l) if g + l else 50.0
-        return out
+    # ---- candle windows -------------------------------------------------
+    def window_stats(self, column: str, bucket: str) -> list[tuple]:
+        """Per symbol, ONLY from trades first seen inside this window:
+        (symbol, open_c, high_c, low_c, close_c, volume, amount_c).
+        'bucket1d' = the whole trading day (the window label starts with its date)."""
+        assert column in ("bucket15", "bucket60", "bucket1d")
+        where, param = ("trade_date = ?", bucket[:10]) if column == "bucket1d" else (f"{column} = ?", bucket)
+        cur = self.con.execute(
+            f"""WITH t AS (
+                    SELECT symbol, rate_c, qty, amount_c,
+                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} ASC,  ord ASC)  AS a,
+                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} DESC, ord DESC) AS d
+                    FROM trades WHERE {where})
+                SELECT symbol,
+                       MAX(CASE WHEN a = 1 THEN rate_c END), MAX(rate_c), MIN(rate_c),
+                       MAX(CASE WHEN d = 1 THEN rate_c END), SUM(qty), SUM(amount_c)
+                FROM t GROUP BY symbol""",
+            (param,),
+        )
+        return cur.fetchall()
 
+    def is_closed(self, timeframe: str, bucket: str) -> bool:
+        return self.con.execute(
+            "SELECT 1 FROM closed_windows WHERE timeframe = ? AND bucket_start = ?", (timeframe, bucket)
+        ).fetchone() is not None
 
-    def ts(s):
-        return pd.Timestamp(s, tz=sc.MARKET_TZ)
+    def mark_closed(self, timeframe: str, bucket: str) -> None:
+        self.con.execute("INSERT OR IGNORE INTO closed_windows VALUES (?, ?)", (timeframe, bucket))
+        self.con.commit()
 
+    def is_partial(self, timeframe: str, bucket: str) -> bool:
+        return self.con.execute(
+            "SELECT 1 FROM partial_windows WHERE timeframe = ? AND bucket_start = ?", (timeframe, bucket)
+        ).fetchone() is not None
 
-    class Maths(unittest.TestCase):
-        @classmethod
-        def setUpClass(cls):
-            rng = np.random.default_rng(1)
-            cls.p = [float(v) for v in 500 + np.cumsum(rng.normal(0, 3, 200))]
-            cls.v = [float(v) for v in rng.integers(0, 9000, 200)]
-            cls.r = sc.calculate_all_indicators(sc._make_candles(cls.p, cls.v))
+    def mark_partial(self, timeframe: str, bucket: str) -> None:
+        self.con.execute("INSERT OR IGNORE INTO partial_windows VALUES (?, ?)", (timeframe, bucket))
+        self.con.commit()
 
-        def same(self, col, ref):
-            exp = np.array([np.nan if v is None else v for v in ref], float)
-            np.testing.assert_allclose(self.r[col].to_numpy(float), exp, rtol=1e-9, atol=1e-6,
-                                       equal_nan=True, err_msg=col)
+    def day_has_partial(self, day: date) -> bool:
+        """Any 15m / 1h window of this day flagged partial (used for the 1d candle)."""
+        return self.con.execute(
+            "SELECT 1 FROM partial_windows WHERE substr(bucket_start, 1, 10) = ? LIMIT 1", (day.isoformat(),)
+        ).fetchone() is not None
 
-        def test_ema_rsi(self):
-            self.same("ema_9", ref_ema(self.p, 9))
-            self.same("ema_21", ref_ema(self.p, 21))
-            self.same("rsi_14", ref_rsi(self.p))
+    # ---- meta / housekeeping -------------------------------------------
+    def get_last_ok(self) -> datetime | None:
+        row = self.con.execute("SELECT value FROM meta WHERE key = 'last_ok_at'").fetchone()
+        return datetime.fromisoformat(row[0]) if row else None
 
-        def test_macd(self):
-            line = [None if b is None else a - b
-                    for a, b in zip(ref_ema(self.p, 12), ref_ema(self.p, 26))]
-            sig = [None] * 25 + ref_ema(line[25:], 9)
-            self.same("macd_line", line)
-            self.same("macd_signal", sig)
-            self.same("macd_histogram", [None if s is None else a - s for a, s in zip(line, sig)])
+    def set_last_ok(self, when: datetime) -> None:
+        self.con.execute("INSERT OR REPLACE INTO meta VALUES ('last_ok_at', ?)", (when.isoformat(),))
+        self.con.commit()
 
-        def test_bollinger_and_volume(self):
-            mid, up, low, avg, rv = ([None] * 200 for _ in range(5))
-            for i in range(19, 200):
-                w = self.p[i - 19:i + 1]
-                mid[i], sd = statistics.fmean(w), statistics.pstdev(w)
-                up[i], low[i] = mid[i] + 2 * sd, mid[i] - 2 * sd
-                if i >= 20:
-                    avg[i] = statistics.fmean(self.v[i - 20:i])
-                    rv[i] = self.v[i] / avg[i] if avg[i] else None
-            for col, ref in [("bb_middle", mid), ("bb_upper", up), ("bb_lower", low),
-                             ("volume_sma_20", avg), ("rvol_20", rv)]:
-                self.same(col, ref)
+    def presession_done(self, day: date, slot: str) -> bool:
+        """Has the pre-session scrape for this slot ('10:30' / '10:45') of this day already been done?"""
+        return self.con.execute("SELECT 1 FROM meta WHERE key = ?", (f"presession:{day.isoformat()}:{slot}",)).fetchone() is not None
 
-        def test_no_future_leakage(self):
-            part = sc.calculate_all_indicators(sc._make_candles(self.p[:90], self.v[:90]))
-            pd.testing.assert_frame_equal(part, self.r.iloc[:90])
+    def mark_presession_done(self, day: date, slot: str) -> None:
+        self.con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"presession:{day.isoformat()}:{slot}", npt_now().isoformat()))
+        self.con.commit()
 
-        def test_insufficient_history(self):
-            r = sc.calculate_all_indicators(sc._make_candles(self.p[:8], self.v[:8]))
-            self.assertTrue(r[sc.INDICATOR_COLUMNS].isna().all().all())
+    def purge(self, today: date) -> None:
+        """Drop old cache rows atomically; rebuild cache if corruption is detected."""
+        cutoff = (today - timedelta(days=RETENTION_DAYS)).isoformat()
+        try:
+            with self.con:
+                self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
+                self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
+        except sqlite3.DatabaseError as exc:
+            if "malformed" not in str(exc).lower() and "corrupt" not in str(exc).lower():
+                raise
+            log.exception("SQLite corruption detected during purge; rebuilding local cache")
+            try:
+                self.con.close()
+            except Exception:
+                pass
+            self._quarantine_corrupt_files(str(exc))
+            self.con = sqlite3.connect(str(self.path), timeout=30)
+            self.con.execute("PRAGMA busy_timeout=30000")
+            self.con.execute("PRAGMA journal_mode=WAL")
+            self.con.execute("PRAGMA synchronous=FULL")
+            self.con.execute("PRAGMA temp_store=MEMORY")
+            self._create_schema()
+            with self.con:
+                self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
+                self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
 
-        def test_zero_window_after_large_volumes(self):
-            r = sc.calculate_rvol(pd.Series([123456789.37] * 25 + [0.0] * 20 + [50.0]))
-            self.assertTrue(math.isnan(r.rvol_20.iloc[-1]))
-
-        def test_mixed_series_rejected(self):
-            df = sc._make_candles([1, 2], [1, 1])
-            df.loc[1, "stock_symbol"] = "B"
-            with self.assertRaises(ValueError):
-                sc.calculate_all_indicators(df)
-
-        def test_built_in_self_test(self):
-            with patch("builtins.print"):
-                self.assertTrue(sc.run_self_test())
-
-
-    class Cleaning(unittest.TestCase):
-        def test_missing_volume_bad_close_duplicates_order(self):
-            df = sc._make_candles([10, 11, 12, 0], [5, None, 7, 1])
-            out = sc._clean_candles(pd.concat([df.iloc[::-1], df.iloc[[0]]]))
-            self.assertEqual(len(out), 3)
-            self.assertTrue(out.candle_start.is_monotonic_increasing)
-            self.assertTrue(math.isnan(out.volume.iloc[1]))
-
-        def test_naive_timestamps(self):
-            s = pd.Series([datetime(2026, 11, 27, 11, 0)])
-            with patch.object(sc, "NAIVE_TZ", "Asia/Kathmandu"):
-                self.assertEqual(sc._utc_series(s).iloc[0], ts("2026-11-27 11:00"))
-                self.assertEqual(sc._as_naive(ts("2026-11-27 11:00")), datetime(2026, 11, 27, 11, 0))
-
-
-    class Schedule(unittest.TestCase):
-        def test_completion_boundaries(self):
-            for start, now, tf, expected in [
-                ("11:00", "11:14:59", "15m", False), ("11:00", "11:15", "15m", True),
-                ("11:00", "11:59", "1h", False), ("11:00", "12:00", "1h", True),
-                ("14:30", "15:00", "1h", True), ("11:00", "14:59", "1day", False),
-                ("11:00", "15:00", "1day", True), ("15:00", "15:00", "15m", False),
-            ]:
-                df = pd.DataFrame({"candle_start": [ts("2026-11-27 " + start).tz_convert("UTC")]})
-                got = len(sc.filter_completed_candles(df, tf, ts("2026-11-27 " + now)))
-                self.assertEqual(got == 1, expected, (start, now, tf))
-
-        def test_trading_week(self):
-            week = [datetime(2026, 11, d).date() for d in range(22, 29)]  # Sunday..Saturday
-            self.assertEqual([sc.is_trading_day(d) for d in week], [False] + [True] * 5 + [False])
-
-        def test_holiday(self):
-            d = datetime(2026, 11, 27).date()
-            with patch.object(sc, "HOLIDAYS", frozenset({d})):
-                self.assertFalse(sc.is_trading_day(d))
-
-        def test_intraday_jobs_gated_by_clock(self):
-            for clock, calls in [("10:59", 0), ("11:15", 1), ("15:00:20", 1), ("15:31", 0)]:
-                with patch.object(sc, "now_npt", return_value=ts("2026-11-27 " + clock)), \
-                     patch.object(sc, "run_cycle") as run:
-                    sc.job_15m()
-                    self.assertEqual(run.call_count, calls, clock)
-
-        def test_startup_recovers_even_on_weekend(self):
-            with patch.object(sc, "run_cycle") as run:
-                sc.job_startup_catchup()
-            run.assert_called_once_with(list(sc.TIMEFRAMES), force=True)
+    def close(self) -> None:
+        self.con.close()
 
 
-    class Processing(unittest.TestCase):
-        T = pd.Timestamp("2026-11-27 05:15", tz="UTC")
+# ==============================================================
+# 5. PROVIDER (Selenium)
+# ==============================================================
 
-        def run_it(self, latest, processed, upsert=None, recompute=False):
-            sc._INSUFFICIENT.clear()
-            repo = MagicMock()
-            repo.upsert.side_effect = upsert or (lambda s, r: len(r))
-            data = {s: sc._make_candles([100.0] * 40, [10] * 40).assign(stock_symbol=s) for s in latest}
-            with patch.object(sc, "get_repo", return_value=repo), \
-                 patch.object(sc, "find_latest_completed", return_value=latest), \
-                 patch.object(sc, "get_processed_candles", return_value=processed), \
-                 patch.object(sc, "get_candles_batch", return_value=data), \
-                 patch.object(sc, "filter_completed_candles", side_effect=lambda c, *a: c):
-                return sc.process_timeframe("1h", self.T, recompute)
+# --- helpers carried over from the original scraper (unchanged) -----------
 
-        def test_only_new_candles(self):
-            r = self.run_it({"A": self.T, "B": self.T}, {"A": self.T})
-            self.assertEqual((r.pending, r.inserted, r.updated), (1, 1, 0))
-
-        def test_recompute(self):
-            r = self.run_it({"A": self.T}, {"A": self.T}, recompute=True)
-            self.assertEqual((r.pending, r.updated), (1, 1))
-
-        def test_one_bad_symbol_does_not_sink_batch(self):
-            def upsert(session, records):
-                if any(x["stock_symbol"] == "B" for x in records):
-                    raise ValueError("numeric overflow")
-                return len(records)
-            r = self.run_it({"A": self.T, "B": self.T, "C": self.T}, {}, upsert)
-            self.assertEqual((r.upserted, r.calc_failures), (2, 1))
-
-        def test_timeframe_failure_isolated(self):
-            with patch.object(sc, "process_timeframe",
-                              side_effect=[RuntimeError("x"), sc.TimeframeResult("1h")]):
-                out = sc.run_cycle(["15m", "1h"], ts("2026-11-27 12:00"))
-            self.assertEqual([r.failed_batches for r in out], [1, 0])
-
-        def test_transient_error_retried(self):
-            err = sys.modules["sqlalchemy.exc"].OperationalError
-            fn = MagicMock(side_effect=[err("select 1", {}, Exception("down")), "ok"])
-            with patch.object(sc.time_module, "sleep"):
-                self.assertEqual(sc.retry_db(fn, "t"), "ok")
-
-        def test_redaction(self):
-            rec = logging.LogRecord("x", 40, "", 0, "postgresql://u:p@ss@host/db password=abc", (), None)
-            out = sc.RedactingFormatter("%(message)s").format(rec)
-            self.assertNotIn("ss@", out)
-            self.assertNotIn("abc", out)
+def _log(msg=""):
+    """Route the original scraper's print() messages into logging, keeping
+    its [warn] / [error] tags as log levels."""
+    text = str(msg).strip()
+    if text.startswith("[error]"):
+        log.error(text[len("[error]"):].strip())
+    elif text.startswith("[warn]"):
+        log.warning(text[len("[warn]"):].strip())
+    elif text:
+        log.info(text)
 
 
-    @unittest.skipUnless(URL, "set TEST_DATABASE_URL to run")
-    class Postgres(unittest.TestCase):
-        @classmethod
-        def setUpClass(cls):
-            from sqlalchemy import create_engine, text
-            from sqlalchemy.orm import sessionmaker
-            cls.text = staticmethod(text)
-            cls.schema = "sig_test_" + uuid.uuid4().hex[:8]
-            cls.engine = create_engine(URL, connect_args={"options": f"-csearch_path={cls.schema}"})
-            with cls.engine.begin() as c:
-                c.execute(text(f"CREATE SCHEMA {cls.schema}"))
-                c.execute(text(
-                    f"CREATE TABLE {sc.CANDLE_TABLE} (stock_symbol text, timeframe text, "
-                    "candle_start timestamptz, open numeric, high numeric, low numeric, close numeric, "
-                    "volume numeric, created_at timestamptz DEFAULT now(), "
-                    "updated_at timestamptz DEFAULT now())"))
-                c.execute(text(
-                    f"CREATE TABLE {sc.INDICATOR_TABLE} (id serial PRIMARY KEY, stock_symbol text NOT NULL, "
-                    "timeframe text NOT NULL, candle_start timestamptz NOT NULL, "
-                    + ", ".join(f"{n} numeric(20,8)" for n in IND)
-                    + ", created_at timestamptz, updated_at timestamptz, "
-                      "UNIQUE (stock_symbol, timeframe))"))
-            cls.saved = (sc.engine, sc.SessionLocal, sc._repo)
-            sc.engine, sc.SessionLocal, sc._repo = cls.engine, sessionmaker(bind=cls.engine), None
-            sc.IndicatorRepository.__init__.__defaults__, cls.defaults = (cls.engine,), sc.IndicatorRepository.__init__.__defaults__
-            cls.sc = sc
-            cls.start = datetime(2026, 11, 20, 5, 15, tzinfo=timezone.utc)  # 11:00 NPT
+# ==================================================
+# Chrome setup
+# ==================================================
 
-        @classmethod
-        def tearDownClass(cls):
-            with cls.engine.begin() as c:
-                c.execute(cls.text(f"DROP SCHEMA {cls.schema} CASCADE"))
-            cls.engine.dispose()
-            sc.engine, sc.SessionLocal, sc._repo = cls.saved
-            sc.IndicatorRepository.__init__.__defaults__ = cls.defaults
+def build_driver():
+    chrome_options = Options()
+    if HEADLESS:
+        chrome_options.add_argument("--headless=new")
+    chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--disable-dev-shm-usage")  # helps in CI containers
+    chrome_options.add_argument("--window-size=1920,1080")
+    chrome_options.add_argument(
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/151.0.0.0 Safari/537.36"
+    )
+    # nepalstock.com is an Angular SPA; obvious automation can get an
+    # empty/partial page, so hide the usual automation flags.
+    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+    chrome_options.page_load_strategy = "eager"      # do not wait for images / subresources
+    chrome_options.add_experimental_option("prefs", {"profile.managed_default_content_settings.images": 2})
+    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    chrome_options.add_experimental_option("useAutomationExtension", False)
 
-        def add(self, sym, n, offset=0):
-            rows = [{"s": sym, "t": self.start + timedelta(minutes=15 * i), "c": 100 + i % 7}
-                    for i in range(offset, offset + n)]
-            with self.engine.begin() as c:
-                c.execute(self.text(
-                    f"INSERT INTO {sc.CANDLE_TABLE} (stock_symbol,timeframe,candle_start,open,high,low,"
-                    "close,volume) VALUES (:s,'15m',:t,:c,:c,:c,:c,100)"), rows)
-
-        def rows(self):
-            with self.engine.connect() as c:
-                return dict(c.execute(self.text(
-                    f"SELECT stock_symbol, candle_start FROM {sc.INDICATOR_TABLE}")).all())
-
-        def test_lifecycle(self):
-            sc, late = self.sc, self.start + timedelta(days=30)  # older than any recent window
-            self.add("AAA", 40)
-            self.add("BBB", 40)
-            first = sc.run_cycle(["15m"], late, force=True)[0]
-            self.assertEqual((first.inserted, first.failed_batches), (2, 0))
-            self.assertEqual(sc.run_cycle(["15m"], late, force=True)[0].pending, 0)
-            self.add("AAA", 1, 40)
-            self.add("AAA", 1, 40)   # duplicate candle
-            self.add("NEW", 30)      # new stock
-            r = sc.run_cycle(["15m"], late, force=True)[0]
-            self.assertEqual((r.inserted, r.updated), (1, 1))
-            self.assertEqual(len(self.rows()), 3)
-            # an older as_of must never move a row backwards
-            sc.run_cycle(["15m"], self.start + timedelta(hours=7), force=True, recompute=True)
-            self.assertEqual(self.rows()["AAA"], self.start + timedelta(minutes=600))
-
-        def test_rollback(self):
-            sc = self.sc
-            repo = sc.IndicatorRepository(self.engine)
-            rec = {"stock_symbol": "RB", "timeframe": "15m", "candle_start": self.start,
-                   **{n: 1.0 for n in IND}}
-            with sc.SessionLocal() as s:
-                repo.upsert(s, [rec])
-                s.rollback()
-            self.assertNotIn("RB", self.rows())
+    driver = webdriver.Chrome(options=chrome_options)
+    driver.execute_cdp_cmd(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"},
+    )
+    return driver
 
 
-    loader = unittest.TestLoader()
-    suite = unittest.TestSuite(
-        loader.loadTestsFromTestCase(case)
-        for case in (Maths, Cleaning, Schedule, Processing, Postgres))
-    logging.disable(logging.CRITICAL)
+# ==================================================
+# Helpers (unchanged from the original scraper)
+# ==================================================
+
+
+def dump_debug_artifacts(driver, tag):
+    """Save a screenshot + full HTML of the current page so a CI failure can
+    actually be diagnosed instead of just logging 'not found'. These get
+    written next to the script; upload them as a workflow artifact (see the
+    actions/upload-artifact step suggested in the accompanying notes)."""
+    debug_dir = Path(__file__).resolve().parent / "_debug"
+    debug_dir.mkdir(exist_ok=True)
     try:
-        return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
-    finally:
-        logging.disable(logging.NOTSET)
+        driver.save_screenshot(str(debug_dir / f"{tag}.png"))
+        (debug_dir / f"{tag}.html").write_text(driver.page_source, encoding="utf-8")
+        _log(f"  [debug] saved {tag}.png / {tag}.html -> {debug_dir}")
+    except Exception as e:
+        _log(f"  [debug] could not save debug artifacts: {e}")
 
+def get_floorsheet_table(driver):
+    """Find the floorsheet table robustly (class string in the live site
+    doesn't match what the original script expected)."""
+    soup = BeautifulSoup(driver.page_source, "html.parser")
 
-# ==========================================================================
-# 11. SQL checks and recommended indexes (--print-sql; nothing is executed)
-# ==========================================================================
-SQL_REFERENCE = r"""
--- Read-only checks (psql)
--- 1. Stocks in market_candles
-SELECT COUNT(DISTINCT stock_symbol) FROM market_candles;
--- 2. Indicator records
-SELECT timeframe, COUNT(*) FROM technical_indicators GROUP BY 1 ORDER BY 1;
--- 3. Available timeframes
-SELECT timeframe, COUNT(*), MIN(candle_start), MAX(candle_start) FROM market_candles GROUP BY 1 ORDER BY 1;
--- 4. Latest candle vs stored indicator. The newest candle may still be forming during market hours.
---    'no record' is expected for series with fewer than 9 candles.
-WITH c AS (SELECT stock_symbol, timeframe, MAX(candle_start) latest, COUNT(DISTINCT candle_start) n
-           FROM market_candles GROUP BY 1, 2)
-SELECT c.*, i.candle_start AS stored,
-       CASE WHEN i.stock_symbol IS NULL THEN 'no record'
-            WHEN i.candle_start < c.latest THEN 'behind' ELSE 'ok' END AS status
-FROM c LEFT JOIN technical_indicators i USING (stock_symbol, timeframe)
-ORDER BY status, 1, 2;
--- 5. Missing indicator records only
-SELECT c.stock_symbol, c.timeframe, COUNT(*) AS candles
-FROM market_candles c
-WHERE NOT EXISTS (SELECT 1 FROM technical_indicators i
-                  WHERE i.stock_symbol = c.stock_symbol AND i.timeframe = c.timeframe)
-GROUP BY 1, 2 ORDER BY 1, 2;
--- 6. Duplicate indicator rows (must return nothing)
-SELECT stock_symbol, timeframe, COUNT(*) FROM technical_indicators GROUP BY 1, 2 HAVING COUNT(*) > 1;
--- 7. Duplicate source candles
-SELECT stock_symbol, timeframe, candle_start, COUNT(*) FROM market_candles
-GROUP BY 1, 2, 3 HAVING COUNT(*) > 1 ORDER BY 4 DESC LIMIT 50;
--- 8. Source OHLCV issues (investigate; never auto-fill)
-SELECT * FROM market_candles
-WHERE close IS NULL OR close <= 0 OR volume < 0
-   OR high < GREATEST(open, close, low)
-   OR low > LEAST(open, close, high)
-   OR candle_start > now();
--- 9. Orphan or impossible values (must return nothing)
-SELECT * FROM technical_indicators
-WHERE rsi_14 NOT BETWEEN 0 AND 100 OR bb_upper < bb_middle OR bb_middle < bb_lower
-   OR rvol_20 < 0 OR candle_start > now();
--- 10. Column types (needed to set SIGNAL_NAIVE_TZ and check numeric precision)
-SELECT table_name, column_name, data_type, numeric_precision, numeric_scale
-FROM information_schema.columns
-WHERE table_name IN ('market_candles', 'technical_indicators') ORDER BY 1, ordinal_position;
+    # Prefer the table inside the .table-responsive wrapper, since that's
+    # unique to the floorsheet grid on this page.
+    wrapper = soup.find("div", class_="table-responsive")
+    table = wrapper.find("table") if wrapper else soup.find("table", class_="table")
+    return table
 
--- Check existing indexes first (\d market_candles). CONCURRENTLY cannot run inside a transaction.
-CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_candles_sym_tf_start
-    ON market_candles (stock_symbol, timeframe, candle_start DESC);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_candles_tf_sym_start
-    ON market_candles (timeframe, stock_symbol, candle_start DESC);
--- Run only if no such constraint exists AND validation query 6 returns no rows.
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_indicators_symbol_tf
-    ON technical_indicators (stock_symbol, timeframe);
+def clean_number_text(text):
+    """Normalize a numeric cell's raw text so pd.to_numeric parses it
+    correctly. NEPSE renders quantity/rate/amount with thousands
+    separators (e.g. "1,234.50") and sometimes non-breaking-space padding.
+    The original code only stripped commas from the `amount` column, so
+    any quantity or rate over 999 (extremely common) silently became NaN
+    — i.e. "empty" — during the later numeric conversion, which is the
+    main thing that was throwing off downstream calculations."""
+    if text is None:
+        return ""
+    return text.replace("\xa0", " ").strip().replace(",", "")
+
+# One browser round-trip returns the cell text; no page_source + BeautifulSoup parsing.
+_TBODY_JS = ("const t = document.querySelector('div.table-responsive table') || document.querySelector('table.table');"
+             " const b = t ? t.querySelector('tbody') : null;")
+_ROWS_JS = _TBODY_JS + r"""
+if (!b) return null;
+return Array.from(b.querySelectorAll('tr')).map(tr =>
+    Array.from(tr.querySelectorAll('td')).map(td => (td.textContent || '').replace(/\u00a0/g, ' ').trim()));
+"""
+_COUNT_JS = _TBODY_JS + " return b ? b.querySelectorAll('tr').length : 0;"
+_FIRST_JS = _TBODY_JS + r"""
+if (!b) return null;
+const tr = b.querySelector('tr');
+if (!tr) return null;
+const td = tr.querySelectorAll('td');
+return td.length >= 2 ? td[1].textContent.trim() : null;
 """
 
 
-class RedactingFormatter(logging.Formatter):
-    """Mask passwords in URLs / DSNs, including those inside tracebacks."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        out = re.sub(r"(://[^:/@\s]+:)[^\s]+@", r"\1***@", super().format(record))
-        return re.sub(r"(password\s*=\s*)('[^']*'|\S+)", r"\1***", out, flags=re.I)
+def get_first_transaction_no(driver):
+    return driver.execute_script(_FIRST_JS)
 
 
-def _main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="NEPSE technical indicator engine (calculation + scheduler)")
-    mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--run", action="store_true", help="start the long-running scheduler")
-    mode.add_argument("--once", action="store_true", help="run one catch-up cycle (writes to DB) and exit")
-    mode.add_argument("--calc", action="store_true", help="calculate and PRINT indicators (no DB writes)")
-    mode.add_argument("--diagnose", action="store_true", help="timestamps, candle alignment, constraints")
-    mode.add_argument("--quality-check", action="store_true", help="read-only source candle quality report")
-    mode.add_argument("--self-test", action="store_true", help="run DB-free maths tests")
-    mode.add_argument("--verify-schema", action="store_true", help="check tables/columns exist")
-    mode.add_argument("--test", action="store_true", help="run the built-in test suite")
-    mode.add_argument("--print-sql", action="store_true", help="print validation and index SQL")
-    mode.add_argument("--list-symbols", action="store_true", help="print all symbols in market_candles")
-    p.add_argument("--symbol", action="append", help="--calc: symbol (repeatable); default all")
-    p.add_argument("--timeframe", action="append", choices=list(TIMEFRAMES), help="repeatable")
-    p.add_argument("--lookback", type=int, default=DEFAULT_LOOKBACK, help="--calc: candles of history")
-    p.add_argument("--tail", type=int, default=5, help="--calc: rows to print per symbol/timeframe")
-    p.add_argument("--as-of", help="--once/--calc: ISO time (naive = Asia/Kathmandu), default now")
-    p.add_argument("--force", action="store_true", help="--once: ignore the trading-day check")
-    p.add_argument("--recompute", action="store_true", help="--once: recalculate all symbols")
-    p.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
-    args = p.parse_args(argv)
-
-    logging.basicConfig(level=args.log_level.upper(),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    for handler in logging.getLogger().handlers:
-        handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-
-    if args.test:
-        return 0 if run_tests() else 1
-    if args.print_sql:
-        print(SQL_REFERENCE)
-        return 0
-    if args.self_test:
-        return 0 if run_self_test() else 1
-    if args.run:
-        return run_scheduler()
-
-    as_of = None
-    if args.as_of:
-        as_of = datetime.fromisoformat(args.as_of)
-        as_of = as_of.replace(tzinfo=NPT) if as_of.tzinfo is None else as_of.astimezone(NPT)
-
+def _asof_text(driver) -> str:
     try:
-        if args.diagnose:
-            diagnose()
-        elif args.quality_check:
-            with SessionLocal() as session:
-                print_quality_report(session)
-        elif args.once:
-            results = run_cycle(args.timeframe or list(TIMEFRAMES), as_of, force=args.force,
-                                recompute=args.recompute)
-            if any(r.failed_batches or r.calc_failures for r in results):
-                return 1
-        elif args.verify_schema:
-            with SessionLocal() as session:
-                problems = verify_schema(session)
-            print("Schema OK" if not problems else f"Schema problems: {problems}")
-            return 0 if not problems else 1
-        elif args.list_symbols:
-            with SessionLocal() as session:
-                for s in get_all_stock_symbols(session):
-                    print(s)
-        elif args.calc:
-            with SessionLocal() as session:
-                result = calculate_all(session, args.symbol, args.timeframe, args.lookback,
-                                       as_of=as_of, tail=args.tail)
-            with pd.option_context("display.max_columns", None, "display.width", 250):
-                print(result.to_string(index=False) if not result.empty else "No results.")
+        return driver.find_element(By.CSS_SELECTOR, ".ticker__date").text.strip()
+    except Exception:
+        return ""
+
+def find_next_button(driver):
+    """Locate the 'Next' pagination link by its visible text, and make sure
+    it isn't the disabled state."""
+    try:
+        candidates = driver.find_elements(
+            By.XPATH,
+            "//a[contains(normalize-space(.), 'Next')] | //li[contains(@class,'next')]//a"
+        )
+    except Exception:
+        return None
+
+    for el in candidates:
+        try:
+            parent_class = el.find_element(By.XPATH, "./..").get_attribute("class") or ""
+            el_class = el.get_attribute("class") or ""
+            if "disabled" in parent_class.lower() or "disabled" in el_class.lower():
+                continue
+            return el
+        except Exception:
+            continue
+
+    return None
+
+def _current_row_count(driver):
+    """Row count of the floorsheet tbody right now (0 if not present)."""
+    return driver.execute_script(_COUNT_JS) or 0
+
+
+def wait_for_rows(driver, timeout=PAGE_LOAD_TIMEOUT):
+    """Block until the floorsheet tbody actually has at least one <tr>.
+    Presence of the <table> element is not enough — on this site the table
+    shell renders immediately while the rows are filled in later by an
+    async API call, and that call can be slower (or blocked) on a CI
+    runner than on a local machine."""
+    return WebDriverWait(driver, timeout, poll_frequency=DOM_POLL_SECONDS).until(
+        lambda d: _current_row_count(d) > 0
+    )
+
+
+def wait_for_stable_table(driver, timeout=PAGE_LOAD_TIMEOUT, settle_time=DOM_POLL_SECONDS, required_stable_checks=2):
+    """Block until the row count of the floorsheet tbody stops changing.
+
+    `wait_for_rows` only proves rows exist — it doesn't prove the async
+    render is *done*. On a slow connection (common for CI runners hitting
+    this site) a page can transiently show a partial row set (e.g. 8 of
+    ~50 rows) that satisfies "at least one row" but is not the final page,
+    which is the main source of silently missed rows. This polls the row
+    count and only returns once it has held steady for a few checks in a
+    row, or returns False if it never stabilizes within `timeout`.
+    """
+    end_time = time.time() + timeout
+    last_count = -1
+    stable_checks = 0
+    while time.time() < end_time:
+        count = _current_row_count(driver)
+        if count > 0 and count == last_count:
+            stable_checks += 1
+            if stable_checks >= required_stable_checks:
+                return True
+        else:
+            stable_checks = 0
+        last_count = count
+        time.sleep(settle_time)
+    return False
+
+
+def _click_filter_submit_button(driver):
+    """Some filter panels (business date / symbol / items-per-page, etc.)
+    only actually apply once a 'Search'/'Filter'/'Apply' button next to the
+    fields is clicked — the dropdown's own 'change' event isn't guaranteed
+    to trigger the real data refetch on every such app. Confirmed via
+    devtools: this app's button is `button.box__filter--search` (labeled
+    "Filter") inside `div.box__filter--btns`. That's tried first; a
+    generic Search/Filter/Apply text match is kept as a fallback in case
+    the class ever changes. If neither is found, this is a no-op, so it
+    never breaks a page where the dropdown already applies immediately on
+    change."""
+    try:
+        btn = driver.find_element(By.CSS_SELECTOR, "button.box__filter--search")
+        if btn.is_displayed() and btn.is_enabled():
+            driver.execute_script("arguments[0].click();", btn)
+            return True
+    except Exception:
+        pass
+
+    xpath = (
+        "//div[contains(@class,'box__filter')]"
+        "//button[contains(translate(normalize-space(.),"
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'search') "
+        "or contains(translate(normalize-space(.),"
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'filter') "
+        "or contains(translate(normalize-space(.),"
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'apply')]"
+    )
+    try:
+        for btn in driver.find_elements(By.XPATH, xpath):
+            try:
+                if btn.is_displayed() and btn.is_enabled():
+                    driver.execute_script("arguments[0].click();", btn)
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _locate_items_per_page_dropdown(driver, timeout=PAGE_LOAD_TIMEOUT):
+    """Locate the page-size <select>, trying locators from most to least
+    specific.
+
+    The real markup (confirmed via devtools) is:
+        div.table__perpage > div.box__filter--field > select
+    i.e. the wrapper class has a *double* dash (`box__filter--field`), not
+    the single dash originally assumed — Angular/BEM-style class names are
+    easy to mistype from a quick read, which is exactly what happened here.
+    `div.table__perpage select` is tried first since it's the outermost,
+    least-likely-to-drift container. `div.box__filter--field select` is
+    tried next as the corrected direct-parent match. If both of those ever
+    stop matching (further markup changes), fall back to matching any
+    <select> that actually contains an `option value="500"` — tied to the
+    real content we care about, not a class name.
+    """
+    locators = [
+        (By.CSS_SELECTOR, "div.table__perpage select"),
+        (By.CSS_SELECTOR, "div.box__filter--field select"),
+        (By.XPATH, "//select[option[@value='500']]"),
+        (By.XPATH, "//select[.//option[normalize-space(text())='500']]"),
+    ]
+    per_locator_timeout = max(5, timeout // len(locators))
+    last_exc = None
+    for by, selector in locators:
+        try:
+            return WebDriverWait(driver, per_locator_timeout).until(
+                EC.presence_of_element_located((by, selector))
+            )
+        except TimeoutException as e:
+            last_exc = e
+            continue
+    raise last_exc
+
+
+def parse_asof_text(text):
+    """Parse the banner text, e.g. 'As of Sep 7, 2026, 3:00:00 PM', into an
+    aware NPT datetime. Raises ProviderError if date or time is missing."""
+    match = re.search(
+        r"([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})\s*,?\s*(\d{1,2}:\d{2}(?::\d{2})?\s*[AaPp][Mm])?",
+        text or "",
+    )
+    if not match or not match.group(2):
+        raise ProviderError(f"could not read date and time from 'As of' banner: {text!r}")
+    normalized = re.sub(r"\s+", " ", f"{match.group(1)} {match.group(2)}").upper().replace(" ,", ",")
+    normalized = normalized.title().replace("Pm", "PM").replace("Am", "AM")
+    for fmt in ("%b %d, %Y %I:%M:%S %p", "%B %d, %Y %I:%M:%S %p",
+                "%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p"):
+        try:
+            return datetime.strptime(normalized, fmt).replace(tzinfo=NPT)
+        except ValueError:
+            continue
+    raise ProviderError(f"unrecognised 'As of' format: {text!r}")
+
+
+def get_asof_datetime(driver):
+    try:
+        text = driver.find_element(By.CSS_SELECTOR, ".ticker__date").text.strip()
+    except Exception as e:
+        raise ProviderError(f"'As of' banner not found: {e}") from e
+    return parse_asof_text(text)
+
+
+def extract_current_page(driver):
+    """Return the rows on the current page as dicts of raw strings."""
+    rows = driver.execute_script(_ROWS_JS)
+
+    if rows is None:
+        _log("Table not found")
+        return []
+
+    data = []
+    skipped = 0
+
+    for cells in rows:
+        # A single-cell row is a placeholder ("No data available", loading
+        # row), not a record.
+        if len(cells) <= 1:
+            continue
+
+        # A decorative extra <td> (icon / spacer) can shift the count away
+        # from 8; drop empty cells and re-check before giving up on the row.
+        if len(cells) != 8:
+            non_empty_cells = [c for c in cells if c]
+            if len(non_empty_cells) == 8:
+                cells = non_empty_cells
+
+        if len(cells) != 8:
+            skipped += 1
+            _log(f"  [warn] skipped row with {len(cells)} cell(s), expected 8: [{' | '.join(cells)}]")
+            continue
+
+        # Columns: SN | Contract No. | Stock Symbol | Buyer | Seller | Quantity | Rate | Amount
+        data.append({
+            "sn": clean_number_text(cells[0]),
+            "contract_no": cells[1],
+            "symbol": cells[2],
+            "buyer": cells[3],
+            "seller": cells[4],
+            "quantity": clean_number_text(cells[5]),
+            "rate": clean_number_text(cells[6]),
+            "amount": clean_number_text(cells[7]),
+        })
+
+    if skipped:
+        _log(f"  [warn] skipped {skipped} row(s) with unexpected cell count on this page")
+
+    return data
+
+
+# --- live scraping --------------------------------------------------------
+
+class SeleniumPager:
+    """Thin wrapper over the page so the walking logic (collect_new_rows) can be
+    tested without a browser. With WARM_PAGE the page stays open: refresh()
+    clicks the site's Filter button and only falls back to a full load()."""
+
+    def __init__(self, driver):
+        self.driver = driver
+        self.loaded = False          # page is open and usable for a warm refresh
+        self.page_size_set = False   # ITEMS_PER_PAGE already applied to this page load
+        self.dirty = False           # last cycle walked past page 1 -> next refresh must reload
+        self.warm = False            # the last refresh() was a warm one
+        self.warm_count = 0
+
+    def load(self) -> None:
+        self.driver.get(URL)
+        try:
+            WebDriverWait(self.driver, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "table.table"))
+            )
+        except TimeoutException as e:
+            self.loaded = False
+            dump_debug_artifacts(self.driver, "table_not_loaded")
+            raise ProviderError("floorsheet table did not load") from e
+        self.loaded, self.page_size_set, self.dirty, self.warm, self.warm_count = True, False, False, False, 0
+
+    def invalidate(self) -> None:
+        """Force the next refresh() to be a full page load."""
+        self.loaded = False
+
+    def refresh(self) -> None:
+        """Get fresh data: warm (Filter click) when possible, else a full load()."""
+        self.warm_count += 1
+        if WARM_PAGE and self.loaded and not self.dirty and self.warm_count <= WARM_FULL_RELOAD_EVERY:
+            try:
+                if self._warm_refresh():
+                    self.warm = True
+                    return
+            except Exception as e:
+                log.warning("warm refresh failed (%s); reloading the page", e)
+        self.load()
+
+    def _warm_refresh(self) -> bool:
+        d = self.driver
+        before = (get_first_transaction_no(d), _current_row_count(d), _asof_text(d))
+        if not _click_filter_submit_button(d):
+            return False
+        end = time.time() + WARM_REFRESH_WAIT_SECONDS
+        while time.time() < end:
+            time.sleep(DOM_POLL_SECONDS)
+            if (get_first_transaction_no(d), _current_row_count(d), _asof_text(d)) != before:
+                break
+        if not wait_for_stable_table(d, timeout=10):
+            return False
+        # The banner is how we know the data really was refreshed.
+        if is_market_open() and (npt_now() - get_asof_datetime(d)).total_seconds() > WARM_MAX_ASOF_AGE_SECONDS:
+            return False
+        return True
+
+    def asof(self) -> datetime:
+        return get_asof_datetime(self.driver)
+
+    def has_rows(self) -> bool:
+        try:
+            wait_for_rows(self.driver, timeout=EMPTY_PAGE_WAIT_SECONDS)
+            return True
+        except TimeoutException:
+            return False
+
+    def set_page_size(self) -> None:
+        """Best effort: show ITEMS_PER_PAGE rows per page so a first full-day
+        scrape needs fewer pages. A single-page table needs no change. Done
+        once per page load."""
+        if self.page_size_set:
+            return
+        d = self.driver
+        try:
+            if find_next_button(d) is None:
+                return
+            before = _current_row_count(d)
+            dropdown = _locate_items_per_page_dropdown(d, timeout=10)
+            Select(dropdown).select_by_value(ITEMS_PER_PAGE)
+            d.execute_script(
+                "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));"
+                "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));",
+                dropdown,
+            )
+            _click_filter_submit_button(d)
+            try:
+                WebDriverWait(d, 6, poll_frequency=DOM_POLL_SECONDS).until(lambda x: _current_row_count(x) != before)
+            except TimeoutException:
+                pass
+            wait_for_stable_table(d, timeout=10)
+            self.page_size_set = True
+        except Exception as e:
+            self.page_size_set = True       # do not pay the dropdown timeouts every cycle
+            log.warning("could not set page size (%s); continuing with the site default", e)
+
+    def read_page(self) -> list[dict]:
+        for attempt in range(1, MAX_RETRIES_PER_PAGE + 1):
+            try:
+                wait_for_stable_table(self.driver, timeout=PAGE_LOAD_TIMEOUT)
+                rows = extract_current_page(self.driver)
+                if rows:
+                    return rows
+                time.sleep(1)
+            except StaleElementReferenceException:
+                time.sleep(1)
+        return []
+
+    def next_page(self) -> bool:
+        d = self.driver
+        old_first = get_first_transaction_no(d)
+        if old_first is None:
+            return False
+        button = find_next_button(d)
+        if button is None:
+            return False
+        clicked = False
+        for attempt in range(1, MAX_RETRIES_PER_PAGE + 1):
+            try:
+                d.execute_script("arguments[0].click();", button)
+                clicked = True
+                break
+            except StaleElementReferenceException:
+                button = find_next_button(d)
+                if button is None:
+                    break
+            except Exception as e:
+                log.warning("Next click failed (%d/%d): %s", attempt, MAX_RETRIES_PER_PAGE, e)
+                time.sleep(1)
+        if not clicked:
+            return False
+        self.dirty = True                   # no longer on page 1: the next cycle reloads
+        for attempt in range(1, MAX_RETRIES_PER_PAGE + 1):
+            try:
+                WebDriverWait(d, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
+                    lambda x: get_first_transaction_no(x) != old_first
+                )
+                break
+            except TimeoutException:
+                log.warning("page did not change after Next (check %d/%d)", attempt, MAX_RETRIES_PER_PAGE)
+                time.sleep(2)
+        return True
+
+
+def _ord(contract_no: str) -> int | None:
+    return int(contract_no) if contract_no.isdigit() else None
+
+
+def detect_direction(page_rows: list[dict]) -> str:
+    """'desc' = newest first (highest contract number on top)."""
+    first, last = _ord(page_rows[0]["contract_no"]), _ord(page_rows[-1]["contract_no"])
+    if first is None or last is None or first == last:
+        return "single"
+    return "desc" if first > last else "asc"
+
+
+def collect_new_rows(
+    pager,
+    seen_for: Callable[[date], set[str]],
+    expected_date: date | None,
+    previous_day_check: Callable[[date, list[dict]], bool] | None = None,
+) -> ScrapeResult:
+    """Load the floorsheet and return ONLY rows not stored yet.
+
+    Newest-first pages: walking stops at the first page that contains an
+    already-stored contract, so a normal minute reads one page. Oldest-first
+    pages cannot be cut short and are scanned fully.
+    expected_date=None accepts whatever date the page banner shows (--force).
+
+    Trading-date evidence: the first 8 digits of every contract number are the real transaction date. A
+    banner that disagrees with expected_date is therefore NOT enough to reject the page (the banner can lag
+    right at the pre-session): page 1 is read and its contract dates decide. If none of them is
+    expected_date the page is a previous trading day and nothing is returned."""
+    pager.refresh()
+    result = ScrapeResult(loaded_at=npt_now())
+    result.asof = pager.asof()
+    banner_stale = expected_date is not None and result.asof.date() != expected_date
+
+    if not pager.has_rows():
+        result.note = (f"page banner shows {result.asof.date()}, not today yet" if banner_stale
+                       else "no rows on the page yet")
+        return result
+
+    target_date = expected_date or result.asof.date()
+    prior_seen = seen_for(target_date)
+    pager.set_page_size()
+
+    cycle_seen: set[str] = set()
+    page = 0
+    while page < MAX_PAGES_PER_CYCLE:
+        page_rows = pager.read_page()
+        if not page_rows:
+            break
+        page += 1
+
+        if page == 1:
+            if pager.warm and prior_seen and not any(r["contract_no"] in prior_seen for r in page_rows):
+                # A warm refresh normally still shows the newest rows we already have.
+                log.info("warm refresh did not show the newest rows; reloading the page")
+                pager.load()
+                result.asof = pager.asof()
+                if not pager.has_rows():
+                    result.note = "no rows on the page yet"
+                    return result
+                pager.set_page_size()
+                page_rows = pager.read_page()
+                if not page_rows:
+                    break
+            result.direction = detect_direction(page_rows)
+            if result.direction == "asc":
+                # Oldest-first is usually a transient state of the page: one reload normally brings back
+                # newest-first, which reads 1 page instead of all of them.
+                log.warning("floorsheet lists oldest first; reloading the page once")
+                pager.load()
+                result.asof = pager.asof()
+                if not pager.has_rows():
+                    result.note = "no rows on the page yet"
+                    return result
+                pager.set_page_size()
+                page_rows = pager.read_page()
+                if not page_rows:
+                    break
+                result.direction = detect_direction(page_rows)
+            if result.direction == "asc":
+                log.warning("floorsheet still lists oldest first; every page must be scanned (slower)")
+            # ---- trading-date evidence from the contract numbers ------------------------------------
+            result.page_dates = contract_date_counts(page_rows)
+            banner_date = result.asof.date()
+            if expected_date is not None:
+                if result.page_dates and expected_date not in result.page_dates:
+                    newest = max(result.page_dates)
+                    result.note = (f"page shows previous trading day data (contracts dated {newest}, "
+                                   f"banner {banner_date}, expected {expected_date})")
+                    result.pages = page
+                    return result
+                if result.page_dates and banner_date != expected_date:
+                    log.warning("page banner shows %s but contract numbers are dated %s: trusting the contract "
+                                "numbers", banner_date, expected_date)
+            elif result.page_dates and banner_date not in result.page_dates:
+                log.warning("page banner shows %s but contract numbers are dated %s",
+                            banner_date, ", ".join(str(d) for d in sorted(result.page_dates)))
+            if not prior_seen and previous_day_check and previous_day_check(target_date, page_rows):
+                result.note = "page still shows the previous trading day"
+                result.pages = page
+                return result
+
+        hit_prior = False
+        added = 0
+        for row in page_rows:
+            contract_no = row["contract_no"]
+            if contract_no in prior_seen:
+                hit_prior = True
+            elif contract_no not in cycle_seen:
+                cycle_seen.add(contract_no)
+                result.rows.append(row)
+                added += 1
+
+        if result.direction != "asc" and hit_prior:
+            break                       # reached rows we already have
+        if added == 0 and not hit_prior:
+            break                       # page gave nothing new: do not loop
+        if not pager.next_page():
+            break
+
+    result.pages = page
+    return result
+
+
+class Browser:
+    """Owns the Chrome instance; can be restarted at any time."""
+
+    def __init__(self):
+        self.driver = None
+
+    def get(self):
+        if self.driver is None:
+            self.driver = build_driver()
+        return self.driver
+
+    def restart(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.driver is not None:
+            try:
+                self.driver.quit()
+            except Exception:
+                pass
+            self.driver = None
+
+
+# ==============================================================
+# 6. VALIDATION
+# ==============================================================
+
+def _to_decimal(value) -> Decimal | None:
+    try:
+        d = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+def _cents(d: Decimal) -> int:
+    return int((d * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def clean_rows(raw_rows: list[dict], invalid: Counter) -> list[TradeRow]:
+    """Drop (and count) rows that fail validation."""
+    clean: list[TradeRow] = []
+    for raw in raw_rows:
+        symbol = (raw.get("symbol") or "").strip().upper()
+        contract_no = (raw.get("contract_no") or "").strip()
+        buyer = (raw.get("buyer") or "").strip()
+        seller = (raw.get("seller") or "").strip()
+
+        if not symbol or len(symbol) > 20:
+            invalid["bad_symbol"] += 1
+            continue
+        if not contract_no.isdigit() or len(contract_no) > 18:
+            invalid["bad_contract_no"] += 1
+            continue
+        if contract_trade_date(contract_no) is None:      # < 8 digits or first 8 digits are not a real date
+            invalid["bad_contract_date"] += 1
+            continue
+        if not buyer or not seller or len(buyer) > 10 or len(seller) > 10:
+            invalid["bad_broker"] += 1
+            continue
+        qty = _to_decimal(raw.get("quantity"))
+        if qty is None or qty <= 0 or qty != qty.to_integral_value():
+            invalid["bad_quantity"] += 1
+            continue
+        rate = _to_decimal(raw.get("rate"))
+        if rate is None or rate <= 0:
+            invalid["bad_rate"] += 1
+            continue
+        amount = _to_decimal(raw.get("amount"))
+        if amount is None or amount < 0:
+            invalid["bad_amount"] += 1
+            continue
+
+        clean.append(TradeRow(
+            contract_no=contract_no, ord=int(contract_no), symbol=symbol, buyer=buyer, seller=seller,
+            sn=int(raw["sn"]) if str(raw.get("sn", "")).isdigit() else 0,
+            qty=int(qty), rate_c=_cents(rate), amount_c=_cents(amount),
+        ))
+    return clean
+
+
+def assign_trade_dates(rows: list[TradeRow], expected_date: date | None, banner_date: date | None,
+                       dropped: Counter) -> dict[date, list[TradeRow]]:
+    """Validation policy for the trading date of each row. The contract number is the source of truth:
+
+      * live mode (expected_date = today in NPT): only rows whose contract date IS expected_date are kept.
+        An older date -> 'stale_previous_day', a later date -> 'future_date': dropped and counted, never
+        stored under today. (The page banner / system clock only gate the scrape; they never decide a row.)
+      * --force (expected_date None): every row is kept under its OWN contract date (a past session can be
+        replayed for tests) - a later date than the banner is still dropped as 'future_date'.
+      * a banner that disagrees with the kept rows logs a WARNING; the contract date wins.
+    Returns {trade_date: rows}."""
+    out: dict[date, list[TradeRow]] = {}
+    for r in rows:
+        d = contract_trade_date(r.contract_no)
+        if d is None:                                           # clean_rows already rejects these
+            dropped["bad_contract_date"] += 1
+        elif expected_date is not None and d < expected_date:
+            dropped["stale_previous_day"] += 1
+        elif (expected_date is not None and d > expected_date) or (banner_date is not None and d > banner_date):
+            dropped["future_date"] += 1
+        else:
+            out.setdefault(d, []).append(r)
+    if dropped.get("future_date"):
+        log.warning("%d row(s) carry a contract date later than today/banner: dropped", dropped["future_date"])
+    if out and banner_date is not None and banner_date not in out:
+        log.warning("page banner date %s differs from contract dates %s: storing under the contract dates",
+                    banner_date, ", ".join(str(d) for d in sorted(out)))
+    return out
+
+
+# ==============================================================
+# 7. POSTGRES SINK
+# ==============================================================
+
+def _money(cents: int) -> Decimal:
+    return (Decimal(cents) / 100).quantize(Decimal("0.01"))
+
+
+def _pct_change(ltp_c: int, previous_close: Decimal | None) -> Decimal | None:
+    """(ltp - previous_close) / previous_close * 100; None if there is no usable previous close."""
+    if not previous_close:
+        return None
+    return ((_money(ltp_c) - previous_close) / previous_close * 100).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+# market_snapshot: previous_close after the upsert. If the stored row is from an earlier day, yesterday's
+# latest_price becomes the previous close; otherwise the stored value is kept (seed used when it is NULL).
+_PREV_EXPR = ("CASE WHEN market_snapshot.trade_date < EXCLUDED.trade_date THEN market_snapshot.latest_price "
+              "ELSE COALESCE(market_snapshot.previous_close, EXCLUDED.previous_close) END")
+
+_SNAPSHOT_COLUMNS = ("stock_symbol", "latest_price", "open_price", "pct_change", "total_quantity",
+                     "total_transactions", "total_amount", "previous_close", "trade_date", "last_trade_at")
+_SNAPSHOT_TAIL = f"""
+    ON CONFLICT (stock_symbol) DO UPDATE SET
+        previous_close     = {_PREV_EXPR},
+        pct_change         = CASE WHEN COALESCE({_PREV_EXPR}, 0) = 0 THEN NULL
+                                  ELSE round((EXCLUDED.latest_price - ({_PREV_EXPR})) / ({_PREV_EXPR}) * 100, 4) END,
+        latest_price       = EXCLUDED.latest_price,
+        open_price         = EXCLUDED.open_price,
+        total_quantity     = EXCLUDED.total_quantity,
+        total_transactions = EXCLUDED.total_transactions,
+        total_amount       = EXCLUDED.total_amount,
+        trade_date         = EXCLUDED.trade_date,
+        last_trade_at      = EXCLUDED.last_trade_at
+    WHERE market_snapshot.trade_date <= EXCLUDED.trade_date
+"""
+
+_CANDLE_COLUMNS = ("stock_symbol", "timeframe", "candle_start", "open", "high", "low", "close", "volume")
+_CANDLE_LITERALS = (("updated_at", "now()"),)
+_CANDLE_TAIL = """
+    ON CONFLICT (stock_symbol, timeframe, candle_start) DO UPDATE SET
+        open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close,
+        volume = EXCLUDED.volume, updated_at = now()
+"""
+
+_PREVIOUS_CLOSES = text("""
+    SELECT DISTINCT ON (stock_symbol) stock_symbol, close
+    FROM market_candles
+    WHERE timeframe = :timeframe AND candle_start < :before AND candle_start >= :after
+    ORDER BY stock_symbol, candle_start DESC
+""")
+
+# Stocks with no candle in the look-back (first days of a fresh install): use the snapshot row.
+_PREVIOUS_CLOSE_FALLBACK = text("""
+    SELECT stock_symbol, CASE WHEN trade_date < :day THEN latest_price ELSE previous_close END
+    FROM market_snapshot
+""")
+
+
+class PgSink:
+    """All PostgreSQL access (through the project's common/db.py)."""
+
+    def __init__(self):
+        from common.db import SessionLocal, close_database_connection
+        self._session = SessionLocal
+        self._dispose = close_database_connection
+
+    def _bulk_upsert(self, table: str, columns: tuple[str, ...], tail: str, rows: list[dict],
+                     literals: tuple[tuple[str, str], ...] = ()) -> None:
+        """One multi-row INSERT ... ON CONFLICT per BULK_PAGE_SIZE rows.
+        psycopg2: execute_values. Any other driver (e.g. psycopg3): executemany."""
+        if not rows:
+            return
+        names = ", ".join([*columns, *(c for c, _ in literals)])
+        with self._session() as db:
+            if db.get_bind().dialect.driver == "psycopg2":
+                from psycopg2.extras import execute_values
+                template = "(" + ",".join(["%s"] * len(columns) + [v for _, v in literals]) + ")"
+                cur = db.connection().connection.cursor()
+                try:
+                    execute_values(cur, f"INSERT INTO {table} ({names}) VALUES %s {tail}",
+                                   [tuple(r[c] for c in columns) for r in rows],
+                                   template=template, page_size=BULK_PAGE_SIZE)
+                finally:
+                    cur.close()
+            else:
+                binds = ",".join([f":{c}" for c in columns] + [v for _, v in literals])
+                db.execute(text(f"INSERT INTO {table} ({names}) VALUES ({binds}) {tail}"),
+                           [{c: r[c] for c in columns} for r in rows])
+            db.commit()
+
+    def upsert_snapshots(self, rows: list[dict]) -> None:
+        self._bulk_upsert("market_snapshot", _SNAPSHOT_COLUMNS, _SNAPSHOT_TAIL, rows)
+
+    def upsert_candles(self, rows: list[dict]) -> None:
+        self._bulk_upsert("market_candles", _CANDLE_COLUMNS, _CANDLE_TAIL, rows, _CANDLE_LITERALS)
+
+    def previous_closes(self, timeframe: str, before: datetime, day: date) -> dict[str, Decimal]:
+        after = before - timedelta(days=PREVIOUS_CLOSE_LOOKBACK_DAYS)
+        with self._session() as db:
+            out = {s: c for s, c in db.execute(_PREVIOUS_CLOSES,
+                                               {"timeframe": timeframe, "before": before, "after": after})}
+            for s, c in db.execute(_PREVIOUS_CLOSE_FALLBACK, {"day": day}):
+                if c is not None:
+                    out.setdefault(s, c)
+        return out
+
+    def close(self) -> None:
+        self._dispose()
+
+
+# ==============================================================
+# 8. ENGINE
+# ==============================================================
+
+def mark_gap_partials(store: LocalStore, last_ok: datetime | None, now: datetime) -> None:
+    """If we were not scraping for a while, trades found now may belong to
+    earlier windows. Flag every window between the last good cycle and now as
+    'partial' (per timeframe) so downstream code knows they are approximate."""
+    day = now.date()
+    open_dt = at(day, MARKET_OPEN)
+    fresh_day = not (last_ok and last_ok.astimezone(NPT).date() == day)
+    ref = open_dt if fresh_day else last_ok
+    ref = max(ref.astimezone(NPT), open_dt)
+    # First scrape of the day AFTER the open: it also holds the pre-session trades, whose time is unknown,
+    # so the windows from the open up to now (the current one included) are never trusted, whatever the gap.
+    unseen_start = fresh_day and (now - open_dt).total_seconds() > BOUNDARY_SLACK_SECONDS
+    if not unseen_start and (now - ref).total_seconds() <= GAP_SECONDS:
+        return
+    for name, minutes, _col in ALL_TIMEFRAMES:      # always tracked, whatever --timeframes selects
+        first, last = bucket_start(ref, minutes), bucket_start(now, minutes)
+        if first == last and not unseen_start:
+            continue
+        for start, _end in window_schedule(day, minutes):
+            if first <= start <= last:
+                store.mark_partial(name, start.isoformat())
+
+
+class Engine:
+    def __init__(self, store: LocalStore, sink: PgSink | None, force: bool = False):
+        self.store = store
+        self.sink = sink
+        self.force = force
+        self.browser = Browser()
+        self.pager: SeleniumPager | None = None
+        self.last_new_rows_at = time.monotonic()
+        self.trade_date: date | None = None                         # trade date of the last good scrape
+        self.last_result: ScrapeResult | None = None                # last good scrape (for state / pre-session retry)
+        self.last_state: MarketState | None = None
+        self.day_status: DayStatus = DayStatus.UNKNOWN              # market-day detection state of today
+        self._probe_failures = 0                                    # consecutive failed detection probes
+        self._last_probe_slot: datetime | None = None               # early-probe slot that ran last (never repeated)
+        self._seen: dict[date, set[str]] = {}                       # contract numbers already stored, per day
+        self._prev_seed: dict[date, dict[str, Decimal]] = {}        # previous closes for brand-new symbols
+
+    # ---- scraping -------------------------------------------------------
+    def seen_for(self, d: date) -> set[str]:
+        """Today's stored contract numbers: loaded from SQLite once, then kept up to date in memory."""
+        if d not in self._seen:
+            self._seen[d] = self.store.seen_contracts(d)
+            for old in [k for k in self._seen if k < d - timedelta(days=RETENTION_DAYS)]:
+                del self._seen[old]
+        return self._seen[d]
+
+    def get_pager(self) -> SeleniumPager:
+        if self.pager is None:
+            self.pager = SeleniumPager(self.browser.get())
+        return self.pager
+
+    def _resume_point(self) -> tuple[str, int] | None:
+        """(contract_no, sn) of the newest stored trade: where scraping resumes after a restart."""
+        d = self.trade_date or next(iter(reversed(self.store.dates_with_trades())), None)
+        return self.store.last_contract(d) if d else None
+
+    def restart_browser(self) -> None:
+        last = self._resume_point()
+        log.info("restarting the browser; resuming after %s",
+                 f"stored contract {last[0]} (SN {last[1]})" if last else "nothing stored yet")
+        self.browser.restart()
+        self.pager = None               # the pager is bound to the old driver
+
+    def _previous_day_check(self, trade_date: date, rows: list[dict]) -> bool:
+        contracts = [r["contract_no"] for r in rows]
+        if len(contracts) < 10:
+            return False
+        return self.store.previous_overlap(trade_date, contracts) / len(contracts) >= 0.9
+
+    def fetch(self, expected_date: date | None) -> ScrapeResult:
+        """One scrape attempt (overridable in tests)."""
+        return collect_new_rows(self.get_pager(), self.seen_for, expected_date, self._previous_day_check)
+
+    def fetch_with_retry(self, expected_date: date | None) -> ScrapeResult | None:
+        for attempt, wait in enumerate(CYCLE_BACKOFF_SECONDS, start=1):
+            try:
+                return self.fetch(expected_date)
+            except Exception as e:
+                log.warning("scrape attempt %d/%d failed: %s", attempt, len(CYCLE_BACKOFF_SECONDS), e)
+                if attempt == 1 and self.pager is not None:
+                    self.pager.invalidate()         # attempt 2: full page reload in the same Chrome
+                else:
+                    self.restart_browser()          # from attempt 2's failure on: fresh Chrome
+                time.sleep(wait)
+        log.error("scrape failed %d times; skipping this cycle", len(CYCLE_BACKOFF_SECONDS))
+        return None
+
+    # ---- one cycle ------------------------------------------------------
+    def scrape_and_sync(self) -> int | None:
+        """scrape -> local store -> market_snapshot -> close finished candle windows.
+        Returns the number of NEW trades stored, or None when the scrape failed."""
+        started = npt_now()
+        expected = None if self.force else started.date()
+        t_scrape = time.monotonic()
+        res = self.fetch_with_retry(expected)
+        scrape_s = time.monotonic() - t_scrape
+        if res is None:
+            self.last_state = None
+            return None
+
+        invalid: Counter = Counter()
+        rows = clean_rows(res.rows, invalid)
+        banner_date = res.asof.date()
+        by_date = assign_trade_dates(rows, expected, banner_date, invalid)    # contract number decides the date
+        trade_date = max(by_date) if by_date else (expected or banner_date)
+        self.trade_date = trade_date
+        self.last_result = res
+        inserted = 0
+        # Windows between the last good scrape and now were not watched live -> partial.
+        # Checked on every successful scrape, not only when rows arrive.
+        last_ok = self.store.get_last_ok()
+        mark_gap_partials(self.store, last_ok, res.loaded_at)
+        stamp = boundary_stamp(res.loaded_at, last_ok)
+        for d, day_rows in sorted(by_date.items()):
+            inserted += self.store.insert_trades(d, stamp, day_rows)      # pre-session rows get the PRE bucket
+            self.seen_for(d).update(r.contract_no for r in day_rows)
+        if inserted:
+            self.last_new_rows_at = time.monotonic()
+        self.store.set_last_ok(res.loaded_at)
+        self.last_state = classify_market_state(res.loaded_at, res.page_dates, banner_date, inserted,
+                                                len(self.seen_for(trade_date)))
+
+        age = (res.loaded_at - res.asof).total_seconds()
+        if is_market_open(res.loaded_at) and self.last_state != MarketState.PREVIOUS_DAY_DATA and age > STALE_BANNER_SECONDS:
+            log.warning("page 'As of' time is %.0fs old", age)
+
+        log.info(
+            "cycle %s | scraped=%d new=%d invalid=%s pages=%d order=%s state=%s date=%s%s",
+            res.loaded_at.strftime("%H:%M:%S"), len(res.rows), inserted,
+            dict(invalid) or 0, res.pages, res.direction or "-", self.last_state.value, trade_date,
+            f" | {res.note}" if res.note else "",
+        )
+
+        t_db = time.monotonic()
+        self.safe(self.sync_daily, "market_snapshot sync")
+        self.safe(lambda: self.close_windows(npt_now()), "candle close")
+        log.info("cycle %s timing | scrape=%.1fs db=%.1fs",
+                 res.loaded_at.strftime("%H:%M:%S"), scrape_s, time.monotonic() - t_db)
+        return inserted
+
+    def market_over(self) -> bool:
+        now = npt_now()
+        return not self.force and now >= at(now.date(), dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE))
+
+    def no_trading_today(self) -> bool:
+        """No session today, decided from the floorsheet itself: past NO_TRADE_DECISION the page still lists only
+        earlier days (no contract number dated today) and no trade of today is stored."""
+        now = npt_now()
+        return (not self.force and now >= at(now.date(), NO_TRADE_DECISION)
+                and self.last_state == MarketState.PREVIOUS_DAY_DATA and not self.seen_for(now.date()))
+
+    def run_cycle(self) -> bool:
+        inserted = self.scrape_and_sync()
+        if inserted is None:
+            return False
+        if inserted or self.no_trading_today() or not (self.force or is_market_open(npt_now())):
+            return True
+
+        # No new trades: re-check after 3s, 5s, 8s, then 1 minute.
+        for wait in (*IDLE_WAITS_SECONDS, IDLE_FINAL_WAIT_SECONDS):
+            if self.market_over() or self.no_trading_today():
+                return True
+            if not self.force:
+                close_dt = at(npt_now().date(), dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE))
+                wait = min(wait, max(0.0, (close_dt - npt_now()).total_seconds()))
+            log.info("no new trades; checking again in %ss", wait)
+            time.sleep(wait)
+            inserted = self.scrape_and_sync()
+            if inserted:
+                return True
+
+        # Still nothing: restart the browser and resume from the stored records.
+        log.warning("no new trades after %s + %ss", "/".join(f"{w}s" for w in IDLE_WAITS_SECONDS),
+                    IDLE_FINAL_WAIT_SECONDS)
+        self.restart_browser()
+        if not (self.market_over() or self.no_trading_today()):
+            self.scrape_and_sync()
+        return True
+
+    @staticmethod
+    def safe(fn: Callable[[], None], what: str) -> None:
+        try:
+            fn()
+        except Exception:
+            log.exception("%s failed; local data is kept and it will be retried", what)
+
+    # ---- market_snapshot ------------------------------------------------
+    def _previous_close_seed(self, d: date) -> dict[str, Decimal]:
+        """Closing price before day d (longest selected timeframe), used for symbols that have no
+        snapshot row yet. Cached per day."""
+        if d not in self._prev_seed:
+            name = max(TIMEFRAMES, key=lambda t: t[1])[0]
+            self._prev_seed[d] = self.sink.previous_closes(name, to_utc(at(d, MARKET_OPEN)), d)
+        return self._prev_seed[d]
+
+    def sync_daily(self) -> None:
+        """Push the day totals of every symbol that traded since the last sync. Totals are computed
+        from ALL of the day's local trades, so the upsert is idempotent (quantity / amount are
+        'added every time' without any risk of double counting)."""
+        if self.sink is None:
+            return
+        for d in self.store.unsynced_dates():
+            symbols = self.store.unsynced_symbols(d)
+            aggregates = self.store.daily_aggregates(d, symbols)
+            previous = self._previous_close_seed(d)
+            snapshots = []
+            for symbol, a in aggregates.items():
+                prev = previous.get(symbol)
+                snapshots.append({
+                    "stock_symbol": symbol,
+                    "latest_price": _money(a["ltp_c"]), "open_price": _money(a["open_c"]),
+                    "pct_change": _pct_change(a["ltp_c"], prev),     # INSERT path; the upsert recomputes it in SQL
+                    "total_quantity": a["volume"], "total_transactions": a["transactions"],
+                    "total_amount": _money(a["amount_c"]),
+                    "previous_close": prev,                          # only used when the symbol has no row yet
+                    "trade_date": d, "last_trade_at": to_utc(a["last_seen"]),
+                })
+            self.sink.upsert_snapshots(snapshots)   # idempotent; retried next cycle on failure
+            self.store.mark_synced(d, symbols)
+            log.info("market_snapshot: %d symbol(s) updated for %s", len(snapshots), d)
+
+    # ---- candles --------------------------------------------------------
+    def close_windows(self, now: datetime, final: bool = False) -> None:
+        """Write every window that has ended and is not closed yet. The last
+        window of the day (also the whole 1d window) waits for post-close
+        scrapes unless final=True."""
+        if self.sink is None:
+            return
+        for d in self.store.dates_with_trades():
+            final_cutoff = at(d, dtime(FINAL_WINDOWS_CLOSE_HOUR, FINAL_WINDOWS_CLOSE_MINUTE))
+            for name, minutes, column in TIMEFRAMES:
+                for start, end in window_schedule(d, minutes):
+                    if end > now:
+                        continue
+                    label = start.isoformat()
+                    if self.store.is_closed(name, label):
+                        continue
+                    if end.time() == MARKET_CLOSE and now < final_cutoff and not final:
+                        continue
+                    self.write_window(name, column, start, label)
+
+    def write_window(self, timeframe: str, column: str, start: datetime, label: str) -> None:
+        daily = column == "bucket1d"
+        # 1d: partial when any 15m / 1h window of that day was partial (informational only).
+        is_partial = self.store.day_has_partial(start.date()) if daily else self.store.is_partial(timeframe, label)
+        if is_partial and not daily:
+            # Not watched live: its trades were first seen later, so their times are unknown.
+            # Writing it (or a flat candle) would be misleading -> skip, never retry.
+            self.store.mark_closed(timeframe, label)
+            log.info("candles %s %s skipped: window was not watched live (partial)",
+                     timeframe, start.strftime("%H:%M"))
+            return
+
+        candle_start = to_utc(start)
+        rows: list[dict] = []
+        traded: set[str] = set()
+        for symbol, o, h, l, c, vol, amt in self.store.window_stats(column, label):
+            traded.add(symbol)
+            rows.append({
+                "stock_symbol": symbol, "timeframe": timeframe, "candle_start": candle_start,
+                "open": _money(o), "high": _money(h), "low": _money(l), "close": _money(c), "volume": vol,
+            })
+
+        # Watched live and no trade: flat candle (volume 0) at the previous price. Today's last traded
+        # price wins over an older candle close.
+        previous = self.sink.previous_closes(timeframe, candle_start, start.date())
+        previous.update({s: _money(rc) for s, rc in
+                         self.store.last_rates_before(start.date(), start.isoformat()).items()})
+        flat = 0
+        for symbol, prev_close in previous.items():
+            if symbol in traded:
+                continue
+            flat += 1
+            rows.append({
+                "stock_symbol": symbol, "timeframe": timeframe, "candle_start": candle_start,
+                "open": prev_close, "high": prev_close, "low": prev_close, "close": prev_close, "volume": 0,
+            })
+
+        self.sink.upsert_candles(rows)
+        self.store.mark_closed(timeframe, label)
+        log.info("candles %s %s closed: %d traded, %d flat%s",
+                 timeframe, start.strftime("%H:%M"), len(traded), flat, " (built from a partial day)" if is_partial else "")
+
+    # ---- main loop ------------------------------------------------------
+    def settle_old_days(self) -> None:
+        """Push anything left over from earlier runs (crash, Postgres outage)."""
+        self.safe(self.sync_daily, "market_snapshot sync")
+        self.safe(lambda: self.close_windows(npt_now()), "candle close")
+
+    def verify_day(self) -> None:
+        """Completeness check: re-read the WHOLE floorsheet of today and compare with the local store.
+        Missing trades are logged as a WARNING and stored (they only affect the 1d candle and the
+        snapshot, because the intraday windows are already closed)."""
+        d = self.trade_date
+        if d is None or d != npt_now().date():
+            return
+        res = None
+        for attempt in (1, 2):
+            try:
+                res = collect_new_rows(self.get_pager(), lambda _d: set(), d)   # empty "seen" = full walk
+                break
+            except Exception as e:
+                log.warning("completeness check attempt %d/2 failed: %s", attempt, e)
+                self.restart_browser()
+        if res is None or not res.rows:
+            log.error("COMPLETENESS CHECK COULD NOT RUN for %s%s", d, f" ({res.note})" if res and res.note else "")
+            return
+        dropped: Counter = Counter()
+        site = assign_trade_dates(clean_rows(res.rows, dropped), d, d, dropped).get(d, [])
+        if dropped:
+            log.warning("completeness check ignored rows that are not %s trades: %s", d, dict(dropped))
+        if not site:
+            log.error("COMPLETENESS CHECK COULD NOT RUN for %s (no %s trades on the page)", d, d)
+            return
+        seen = self.seen_for(d)
+        stored_before = len(seen)
+        missing = [r for r in site if r.contract_no not in seen]
+        site_total = len(site)
+        site_max_sn = max(r.sn for r in site)
+        site_last = max(site, key=lambda r: r.ord).contract_no
+        if missing:
+            self.store.insert_trades(d, npt_now(), missing)
+            seen.update(r.contract_no for r in missing)
+            log.warning("COMPLETENESS WARNING %s: site has %d trades (max SN %d, last contract %s) but the local "
+                        "store had %d -> %d trade(s) were MISSING and are now stored (first missing contract %s)",
+                        d, site_total, site_max_sn, site_last, stored_before, len(missing),
+                        min(missing, key=lambda r: r.ord).contract_no)
+        else:
+            log.info("completeness OK %s: all %d site trades are stored (max SN %d, last contract %s)",
+                     d, site_total, site_max_sn, site_last)
+        extra = len(seen) - site_total
+        if extra > 0:
+            log.warning("local store has %d trade(s) for %s that the site no longer lists", extra, d)
+        if site_max_sn != site_total:
+            log.warning("SN is not contiguous: max SN %d vs %d rows read from the site", site_max_sn, site_total)
+
+    def catch_up(self) -> None:
+        """Started after the close of a trading day: one full scrape stores every trade of the day."""
+        if self.scrape_and_sync() is None:
+            log.error("catch-up scrape failed; today's trades were NOT stored")
+        elif self.last_state == MarketState.PREVIOUS_DAY_DATA:
+            log.info("floorsheet has no trades dated %s: not a trading day", npt_now().date())
+
+    def finish(self, verify: bool = True) -> None:
+        if verify and not self.force:
+            self.safe(self.verify_day, "completeness check")
+        self.safe(self.sync_daily, "market_snapshot sync")
+        self.safe(lambda: self.close_windows(npt_now(), final=True), "final candle close")
+        self.browser.close()
+        self.pager = None
+        self.store.purge(npt_now().date())
+
+    @staticmethod
+    def _sleep_until(deadline: datetime) -> None:
+        while True:
+            remaining = (deadline - npt_now()).total_seconds()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 30))
+
+    # ---- market-day detection ------------------------------------------
+    def _set_day_status(self, status: DayStatus, why: str) -> None:
+        if status != self.day_status:
+            log.info("market day: %s -> %s (%s)", self.day_status.value, status.value, why)
+            self.day_status = status
+
+    def probe_market_day(self, today: date) -> Probe:
+        """READ-ONLY look at page 1 of the floorsheet (nothing is stored): is any contract number dated `today`?
+        A page that loaded but has none (empty, or earlier days only) is NO_TODAY. Any browser / network / website
+        error is FAILED - never NO_TODAY: the first failure reloads the page, later ones restart Chrome."""
+        try:
+            pager = self.get_pager()
+            pager.refresh()
+            rows = pager.read_page() if pager.has_rows() else []
+        except Exception as e:
+            self._probe_failures += 1
+            log.warning("market-day check failed (%d in a row): %s", self._probe_failures, e)
+            if self.pager is not None:
+                if self._probe_failures == 1:
+                    self.pager.invalidate()
+                else:
+                    self.restart_browser()
+            return Probe.FAILED
+        self._probe_failures = 0
+        return classify_probe(today, rows)
+
+    def provisional_check(self, today: date) -> None:
+        """Early probe (10:30 -> ...). A hit makes today a provisional trading day; a miss or a failure decides
+        nothing (the 11:00 confirmation is the only place that can declare a no-trading day)."""
+        res = self.probe_market_day(today)
+        if res == Probe.TODAY_FOUND:
+            self._set_day_status(DayStatus.PROVISIONAL, f"contract dated {today} on the floorsheet")
+        elif res == Probe.NO_TODAY:
+            log.info("early check: no contract dated %s yet; not a holiday verdict, waiting for the %s confirmation",
+                     today, MARKET_OPEN.strftime("%H:%M"))
+
+    def _next_probe_time(self, today: date) -> datetime | None:
+        """Next early-probe time (10:30:03, 10:32:03, ...) at or after now; None when no probe is due before 11:00.
+        Up to EARLY_DETECTION_END every day; after it only while today is provisional."""
+        start = at(today, PRE_SESSION_SLOTS[0]) + timedelta(seconds=SCRAPE_SECOND)
+        elapsed = (npt_now() - start).total_seconds()
+        k = 0 if elapsed <= 0 else math.ceil(elapsed / DETECTION_INTERVAL_SECONDS)
+        t = start + timedelta(seconds=k * DETECTION_INTERVAL_SECONDS)
+        while self._last_probe_slot is not None and t <= self._last_probe_slot:
+            t += timedelta(seconds=DETECTION_INTERVAL_SECONDS)      # a slot is probed once
+        if t >= at(today, MARKET_OPEN):
+            return None
+        if t > at(today, EARLY_DETECTION_END) and self.day_status != DayStatus.PROVISIONAL:
+            return None
+        return t
+
+    def _wait_with_detection(self, today: date, deadline: datetime) -> None:
+        """_sleep_until(deadline) that runs the early probes that fall due on the way (never when --force)."""
+        while True:
+            nxt = None if self.force else self._next_probe_time(today)
+            if nxt is None or nxt >= deadline:
+                self._sleep_until(deadline)
+                return
+            self._sleep_until(nxt)
+            self._last_probe_slot = nxt
+            self.provisional_check(today)
+
+    def _provisional_from_last_scrape(self, today: date) -> None:
+        """A pre-session scrape that read today's contracts is the same evidence as an early probe."""
+        res = self.last_result
+        if (self.day_status == DayStatus.UNKNOWN and res is not None and res.loaded_at is not None
+                and res.loaded_at.astimezone(NPT).date() == today and today in res.page_dates):
+            self._set_day_status(DayStatus.PROVISIONAL, f"pre-session scrape read contracts dated {today}")
+
+    def confirm_market_day(self, today: date) -> bool:
+        """Final market-day check at the 11:00 open (or at once on a later start). ALWAYS runs a fresh check, whatever
+        the provisional state. True = run the regular engine, False = confirmed no trading data today (stop).
+          - contract dated today found                      -> CONFIRMED
+          - nothing found / failed on every try, but today's contracts are already in the local store -> CONFIRMED
+          - last check read the page and found no contract dated today -> NO_TRADING (False)
+          - last check FAILED -> unverifiable: NOT declared a no-trading day; True, the regular engine runs and the
+            11:05 rule (no_trading_today) decides from its own scrapes."""
+        res = Probe.FAILED
+        for wait in (0, *CONFIRM_RETRY_WAITS_SECONDS):
+            if wait:
+                time.sleep(wait)
+            res = self.probe_market_day(today)
+            if res == Probe.TODAY_FOUND:
+                self._set_day_status(DayStatus.CONFIRMED, f"{MARKET_OPEN.strftime('%H:%M')} check found a contract dated {today}")
+                return True
+            log.info("confirmation check: %s (contract dated %s not seen); re-checking", res.value, today)
+        if self.seen_for(today):
+            self._set_day_status(DayStatus.CONFIRMED, f"{len(self.seen_for(today))} trade(s) of {today} are already stored")
+            return True
+        if res == Probe.FAILED:
+            log.error("market-day confirmation could not be verified (website / network failure); NOT declaring a "
+                      "no-trading day - the regular engine continues and decides at %s", NO_TRADE_DECISION.strftime("%H:%M"))
+            return True
+        self._set_day_status(DayStatus.NO_TRADING, f"no contract dated {today} on the floorsheet at confirmation")
+        return False
+
+    def pre_session_cycle(self) -> bool:
+        """One pre-session scrape. Returns False when the scrape itself failed (slot not marked done).
+        Right after a slot the page can still show the previous day: re-check a few times (5s / 10s / 20s)
+        before accepting 'nothing yet' - the next slot / the regular loop picks the trades up anyway."""
+        for wait in (0, *PRE_SESSION_RETRY_WAITS_SECONDS):
+            if wait:
+                time.sleep(wait)
+            if npt_now() >= at(npt_now().date(), MARKET_OPEN):
+                return True
+            inserted = self.scrape_and_sync()
+            if inserted is None:
+                return False
+            if inserted or self.last_state not in (MarketState.PREVIOUS_DAY_DATA, MarketState.NOT_STARTED):
+                return True
+            log.info("pre-session: page shows no trades of today yet (%s); re-checking", self.last_state.value)
+        return True
+
+    def pre_session_phase(self, today: date) -> None:
+        """10:30 and 10:45 NPT: scrape the pre-session trades. Started late? ONE catch-up scrape covers every
+        slot that already passed (the floorsheet is cumulative); slots finished earlier are not repeated."""
+        open_dt = at(today, MARKET_OPEN)
+        first_dt = at(today, PRE_SESSION_SLOTS[0])
+        if npt_now() < first_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS):
+            log.info("waiting for the first pre-session scrape at %s NPT", PRE_SESSION_SLOTS[0].strftime("%H:%M"))
+            self._sleep_until(first_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
+        for slot in PRE_SESSION_SLOTS:
+            label, slot_dt = slot.strftime("%H:%M"), at(today, slot)
+            if npt_now() >= open_dt:
+                return                                  # regular session: its first cycle is the catch-up scrape
+            if self.store.presession_done(today, label):
+                log.info("pre-session %s already scraped; not repeating it", label)
+                continue
+            if npt_now() < slot_dt:
+                self.browser.get()                      # have Chrome ready
+                self._wait_with_detection(today, slot_dt + timedelta(seconds=SCRAPE_SECOND))
+                log.info("pre-session %s scrape", label)
+            else:
+                log.info("pre-session %s is already past: one catch-up scrape", label)
+            if self.pre_session_cycle():
+                self._provisional_from_last_scrape(today)
+                for s_ in PRE_SESSION_SLOTS:            # one scrape covers every slot that has already started
+                    if at(today, s_) <= npt_now():
+                        self.store.mark_presession_done(today, s_.strftime("%H:%M"))
+            else:
+                log.error("pre-session %s scrape failed; the next slot / regular session will catch up", label)
+
+    def run_session(self, once: bool = False) -> None:
+        """One trading session: pre-session 10:30 + 10:45, regular 11:00-15:00, final scrapes until 15:05."""
+        today = npt_now().date()
+        self.day_status = DayStatus.UNKNOWN             # market-day detection starts fresh every session
+        self._last_probe_slot = None
+        self.store.purge(today)
+        self.settle_old_days()
+
+        last = self._resume_point()
+        if last:
+            log.info("local store: %d trade(s) for today, newest contract %s (SN %s)",
+                     len(self.seen_for(today)), last[0], last[1])
+
+        close_dt = at(today, dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE))
+        if not self.force:
+            if npt_now() >= close_dt:
+                log.info("market closed for today; catch-up scrape of the full floorsheet")
+                self.catch_up()                 # the catch-up is itself a full walk: no second check needed
+                self.finish(verify=False)
+                return
+            open_dt = at(today, MARKET_OPEN)
+            if npt_now() < open_dt and not once:
+                self.pre_session_phase(today)
+            if npt_now() < open_dt:
+                log.info("waiting for the market to open at %s NPT", MARKET_OPEN)
+                self._wait_with_detection(today, open_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
+                self.browser.get()              # have Chrome ready
+                self._wait_with_detection(today, open_dt)
+            if not self.confirm_market_day(today):      # 11:00 (or late start): contract dates must confirm today
+                log.info("no contract dated %s on the floorsheet at confirmation: no trading data today; scraping "
+                         "stopped for %s, next detection tomorrow %s NPT", today, today, PRE_SESSION_SLOTS[0].strftime("%H:%M"))
+                self.finish(verify=False)
+                return
+
+        log.info("floorsheet engine running (force=%s, db=%s)", self.force, self.sink is not None)
+        phase = None
+        while True:
+            if not self.force and npt_now() >= close_dt:
+                break
+            cycle_wall = npt_now()
+            if schedule_phase(cycle_wall) != phase:
+                phase = schedule_phase(cycle_wall)
+                log.info("phase: %s", phase.value)    # regular -> finalization at 15:00: scraping continues to 15:05
+            try:
+                self.run_cycle()
+            except Exception:
+                log.exception("unexpected error in cycle; continuing")
+            if self.no_trading_today():
+                self._set_day_status(DayStatus.NO_TRADING, f"no trades dated {today} after {NO_TRADE_DECISION.strftime('%H:%M')}")
+                log.info("floorsheet has no trades dated %s after %s NPT: not a trading day; nothing to do",
+                         today, NO_TRADE_DECISION.strftime("%H:%M"))
+                break
+            if once:
+                break
+            ref_start = cycle_wall
+            if (npt_now() - cycle_wall).total_seconds() >= POLL_SECONDS:         # idle chain drifted: back to :03
+                ref_start = npt_now() - timedelta(seconds=MIN_CYCLE_GAP_SECONDS)
+            pause = (next_cycle_slot(ref_start) - npt_now()).total_seconds()     # hh:mm:03 every minute
+            if not self.force:
+                pause = min(pause, (close_dt - npt_now()).total_seconds())
+            if pause > 0:
+                time.sleep(pause)
+
+        log.info("session over; finalizing")
+        self.finish()
+
+    def run(self, once: bool = False, single_day: bool = False) -> None:
+        """Session after session: sleeps through the nights; a day without trades ends itself early."""
+        while True:
+            self.run_session(once)
+            if once or single_day or self.force:
+                return
+            nxt = next_session_start(npt_now())
+            log.info("next session check %s NPT", nxt.strftime("%a %Y-%m-%d %H:%M"))
+            self._sleep_until(nxt - timedelta(seconds=2 * START_BROWSER_BEFORE_OPEN_SECONDS))
+
+
+# ==============================================================
+# 9. ENTRY POINT
+# ==============================================================
+
+def setup_logging(level: str = "INFO") -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+
+
+def main() -> int:
+    global TIMEFRAMES
+    parser = argparse.ArgumentParser(description="NEPSE live floorsheet engine")
+    parser.add_argument("--no-db", action="store_true", help="do not touch PostgreSQL (scrape + local store only)")
+    parser.add_argument("--force", action="store_true", help="ignore trading-day / market-hours gating (testing)")
+    parser.add_argument("--once", action="store_true", help="run a single cycle and finish")
+    parser.add_argument("--local-db", default=str(LOCAL_DB_PATH), help="path of the local SQLite file")
+    parser.add_argument("--timeframes", default=",".join(t[0] for t in TIMEFRAMES),
+                        help="candle timeframes to write, comma separated (15m, 1h, 1d)")
+    parser.add_argument("--single-day", action="store_true", help="run today's session only, then exit")
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args()
+    try:
+        TIMEFRAMES = parse_timeframes(args.timeframes)
+    except ValueError as e:
+        parser.error(str(e))
+
+    setup_logging(args.log_level)
+    store = LocalStore(args.local_db)
+    sink = None if args.no_db else PgSink()
+    engine = Engine(store, sink, force=args.force)
+    try:
+        engine.run(once=args.once, single_day=args.single_day)
+    except KeyboardInterrupt:
+        log.info("stopped by user")
+        engine.browser.close()
     finally:
-        close_database_connection()
+        store.close()
+        if sink is not None:
+            sink.close()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(_main())
+    sys.exit(main())
