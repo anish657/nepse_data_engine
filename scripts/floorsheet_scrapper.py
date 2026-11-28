@@ -71,6 +71,7 @@ Needs: selenium, beautifulsoup4, sqlalchemy, tzdata, common/db.py, psycopg2 (bul
 
 import argparse
 import logging
+import os
 import math
 import re
 import sqlite3
@@ -444,10 +445,55 @@ class LocalStore:
     already pushed to Postgres, which windows are closed / partial."""
 
     def __init__(self, path: Path | str):
-        self.con = sqlite3.connect(str(path))
-        self.con.execute("PRAGMA journal_mode=WAL")
-        self.con.execute("PRAGMA synchronous=NORMAL")
-        self.con.execute("PRAGMA temp_store=MEMORY")
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.con = self._connect_checked()
+        self._create_schema()
+
+    def _connect_checked(self) -> sqlite3.Connection:
+        """Open SQLite safely; quarantine a malformed local cache and start fresh.
+
+        The corrupt database is preserved (with WAL/SHM sidecars if present) for
+        later forensic/recovery attempts. This local DB is a cache; PostgreSQL is
+        the durable store. Never silently delete the damaged file.
+        """
+        con = sqlite3.connect(str(self.path), timeout=30)
+        con.execute("PRAGMA busy_timeout=30000")
+        try:
+            result = con.execute("PRAGMA quick_check").fetchone()
+            if result and result[0] == "ok":
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("PRAGMA synchronous=FULL")
+                con.execute("PRAGMA temp_store=MEMORY")
+                return con
+            detail = result[0] if result else "quick_check returned no result"
+        except sqlite3.DatabaseError as exc:
+            detail = str(exc)
+        con.close()
+        self._quarantine_corrupt_files(detail)
+        con = sqlite3.connect(str(self.path), timeout=30)
+        con.execute("PRAGMA busy_timeout=30000")
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=FULL")
+        con.execute("PRAGMA temp_store=MEMORY")
+        return con
+
+    def _quarantine_corrupt_files(self, reason: str) -> None:
+        """Rename corrupt SQLite files rather than deleting them."""
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        log.error("SQLite integrity check failed (%s). Quarantining local DB and rebuilding cache.", reason)
+        for suffix in ("", "-wal", "-shm"):
+            source = Path(str(self.path) + suffix)
+            if source.exists():
+                target = Path(str(self.path) + f".corrupt_{stamp}" + suffix)
+                try:
+                    os.replace(source, target)
+                    log.warning("Preserved damaged SQLite file: %s", target)
+                except OSError as exc:
+                    log.exception("Could not quarantine %s: %s", source, exc)
+                    raise RuntimeError(f"Unable to preserve corrupted SQLite file {source}; stopping safely") from exc
+
+    def _create_schema(self) -> None:
         self.con.executescript("""
             CREATE TABLE IF NOT EXISTS trades (
                 trade_date   TEXT    NOT NULL,
@@ -482,7 +528,7 @@ class LocalStore:
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
         if "sn" not in {r[1] for r in self.con.execute("PRAGMA table_info(trades)")}:
-            self.con.execute("ALTER TABLE trades ADD COLUMN sn INTEGER NOT NULL DEFAULT 0")   # older local file
+            self.con.execute("ALTER TABLE trades ADD COLUMN sn INTEGER NOT NULL DEFAULT 0")
         self.con.commit()
 
     # ---- trades ---------------------------------------------------------
@@ -660,13 +706,34 @@ class LocalStore:
         self.con.commit()
 
     def purge(self, today: date) -> None:
-        """Drop local data older than RETENTION_DAYS."""
+        """Drop old cache rows atomically; rebuild cache if corruption is detected."""
         cutoff = (today - timedelta(days=RETENTION_DAYS)).isoformat()
-        self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
-        self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-        self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-        self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
-        self.con.commit()
+        try:
+            with self.con:
+                self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
+                self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
+        except sqlite3.DatabaseError as exc:
+            if "malformed" not in str(exc).lower() and "corrupt" not in str(exc).lower():
+                raise
+            log.exception("SQLite corruption detected during purge; rebuilding local cache")
+            try:
+                self.con.close()
+            except Exception:
+                pass
+            self._quarantine_corrupt_files(str(exc))
+            self.con = sqlite3.connect(str(self.path), timeout=30)
+            self.con.execute("PRAGMA busy_timeout=30000")
+            self.con.execute("PRAGMA journal_mode=WAL")
+            self.con.execute("PRAGMA synchronous=FULL")
+            self.con.execute("PRAGMA temp_store=MEMORY")
+            self._create_schema()
+            with self.con:
+                self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
+                self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
 
     def close(self) -> None:
         self.con.close()
