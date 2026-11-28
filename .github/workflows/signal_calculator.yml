@@ -43,11 +43,19 @@ jobs:
         run: printf '%s\n' "$ENV_FILE" > .env
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
+      - name: Verify common package
+        run: |
+          echo "Repository root: $GITHUB_WORKSPACE"
+          echo "Checking common directory..."
+          ls -la "$GITHUB_WORKSPACE"
+          ls -la "$GITHUB_WORKSPACE/common"
+          test -f "$GITHUB_WORKSPACE/common/db.py"
 
-      - name: Run Signal Calculator scheduler
+      - name: Run Signal Calculator
         env:
           TZ: Asia/Kathmandu
           PYTHONUNBUFFERED: "1"
+          PYTHONPATH: ${{ github.workspace }}
         run: python signal_calculator/Signal_calculator.py --run
 
   # Attempt to re-enable the workflow if GitHub has disabled its schedule.
