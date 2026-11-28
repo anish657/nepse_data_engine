@@ -1,31 +1,38 @@
-httpx
-psycopg[binary]
-SQLAlchemy
-python-dotenv
-tenacity
-tzdata
-pytest
+# ---- Core DB / config (common/db.py) ----
 SQLAlchemy>=2.0
 psycopg[binary]>=3.2
 pydantic-settings>=2.0
 python-dotenv>=1.0
+tenacity
+tzdata                      # Asia/Kathmandu time zone (floorsheet engine)
 
-pandas
-numpy
-requests
+# ---- Floorsheet engine (floorsheet_scrapper.py) ----
+selenium>=4.6,<5            # 4.6+ finds chromedriver itself (webdriver-manager is not needed)
 beautifulsoup4
 lxml
+
+# ---- HTTP ----
+httpx
+requests
+
+# ---- Data / analysis ----
+pandas
+numpy
+scipy
+networkx
+openpyxl
+
+# ---- Reports / notebooks ----
 matplotlib
 jinja2
-python-dotenv
-openpyxl
+reportlab
+pypdf
 nbconvert
 ipykernel
-selenium
-webdriver-manager
-reportlab
-tenacity
+
+# ---- Other integrations ----
 snowflake-connector-python[pandas]
-pypdf
-networkx
-scipy
+webdriver-manager
+
+# ---- Tests ----
+pytest
