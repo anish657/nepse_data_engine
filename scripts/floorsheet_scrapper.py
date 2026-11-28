@@ -37,9 +37,10 @@ Pre-session + trading date (added)
     the page banner (see contract_trade_date / assign_trade_dates / classify_market_state).
   - Trades first seen before 11:00, in the first scrape at the 11:00 open (they happened since the 10:45 scrape),
     or with a contract number lower than a known pre-session trade (found late) are all pre-session.
-  - Pre-session rows get the sentinel bucket 'PRE' in bucket15 / bucket60: they count in the daily snapshot
-    and in the 1d candle (open price = first trade of the day, pre-session included) but are in NO
-    15m / 1h candle. The regular-session candle grid stays anchored at 11:00.
+  - Pre-session trades from the 10:30 and 10:45 scrapes get separate 15m buckets (10:30 and 10:45).
+    They are also included in the first 1h candle (11:00-12:00) and in the daily candle.
+    The regular 1h grid stays anchored at 11:00. Late-discovered pre-session rows without a reliable
+    15m slot remain in PRE for 15m, but are included in the first 1h and daily candle.
 
 Behaviour
   - Started early? It waits for the 10:30 pre-session scrape, then 11:00 NPT. Never stops scraping between 11:00 and 15:05.
@@ -158,7 +159,7 @@ MARKET_OPEN = dtime(11, 0)           # regular session; the 15m / 1h / 1d candle
 MARKET_CLOSE = dtime(15, 0)
 PRE_SESSION_SLOTS = (dtime(10, 30), dtime(10, 45))   # pre-session scrape times (real trades)
 PRE_SESSION_RETRY_WAITS_SECONDS = (5, 10, 20)        # page still on the previous day right after a slot -> re-check
-PRE_BUCKET = "PRE"                   # bucket15 / bucket60 label of pre-session trades (matches no candle window)
+PRE_BUCKET = "PRE"                   # fallback 15m label when pre-session slot cannot be determined
 # No weekday / holiday calendar: the contract numbers on the floorsheet say whether today trades. If the page
 # still lists only earlier days at this time and nothing of today is stored, there is no session today.
 NO_TRADE_DECISION = dtime(11, 5)
@@ -315,11 +316,22 @@ def classify_probe(today: date, rows: list[dict]) -> Probe:
 
 
 def trade_bucket(seen_at: datetime, trade_date: date, minutes: int) -> str:
-    """Candle bucket label stored with a trade. A trade first seen BEFORE the 11:00 open of its own trading
-    date is a pre-session trade: it gets PRE_BUCKET, so it is in the daily totals / 1d candle but in no
-    15m / 1h window (never clamped into the 11:00 candle). Everything else: the regular window."""
+    """Bucket trades by scrape-time estimate.
+
+    Pre-session 10:30 and 10:45 scrapes get their own 15m buckets. For 1h,
+    pre-session trades are assigned to the first regular hourly bucket (11:00),
+    so that the 11:00-12:00 candle includes them. Rows first discovered at/after
+    11:00 but identified as pre-session have no reliable 15m slot and use PRE.
+    Daily aggregation always includes all trade-date rows.
+    """
     seen_at = seen_at.astimezone(NPT)
     if seen_at.date() == trade_date and seen_at < at(trade_date, MARKET_OPEN):
+        if minutes == 60:
+            return at(trade_date, MARKET_OPEN).isoformat()
+        if minutes == 15 and seen_at.time() >= PRE_SESSION_SLOTS[0]:
+            slot_index = int((seen_at - at(trade_date, PRE_SESSION_SLOTS[0])).total_seconds() // (15 * 60))
+            slot_index = max(0, min(slot_index, len(PRE_SESSION_SLOTS) - 1))
+            return at(trade_date, PRE_SESSION_SLOTS[slot_index]).isoformat()
         return PRE_BUCKET
     return bucket_start(seen_at, minutes).isoformat()
 
@@ -337,11 +349,20 @@ def bucket_start(dt: datetime, minutes: int) -> datetime:
 
 def window_schedule(day: date, minutes: int) -> list[tuple[datetime, datetime]]:
     open_dt = at(day, MARKET_OPEN)
-    count = 240 // minutes  # 4-hour session
-    return [
+    count = 240 // minutes  # regular 4-hour session
+    regular = [
         (open_dt + timedelta(minutes=i * minutes), open_dt + timedelta(minutes=(i + 1) * minutes))
         for i in range(count)
     ]
+    # Only 15m candles get the two pre-session windows. Hourly candle grid remains
+    # 11:00-12:00, 12:00-13:00, ... and daily is the whole trade date.
+    if minutes == 15:
+        pre = [
+            (at(day, slot), at(day, slot) + timedelta(minutes=15))
+            for slot in PRE_SESSION_SLOTS
+        ]
+        return pre + regular
+    return regular
 
 
 def next_session_start(now: datetime) -> datetime:
@@ -495,7 +516,7 @@ class LocalStore:
             [
                 (trade_date.isoformat(), r.contract_no, r.ord, r.sn, r.symbol, r.buyer, r.seller, r.qty,
                  r.rate_c, r.amount_c, seen_at.isoformat(),
-                 *((PRE_BUCKET, PRE_BUCKET) if pre_max is not None and r.ord < pre_max else (b15, b60)))
+                 *((PRE_BUCKET, at(trade_date, MARKET_OPEN).isoformat()) if pre_max is not None and r.ord < pre_max else (b15, b60)))
                 for r in rows
             ],
         )
