@@ -48,7 +48,7 @@ jobs:
         env:
           TZ: Asia/Kathmandu
           PYTHONUNBUFFERED: "1"
-        run: python Signal_calculator.py --run
+        run: python signal_calculator/Signal_calculator.py --run
 
   # Attempt to re-enable the workflow if GitHub has disabled its schedule.
   # This does not guarantee protection against GitHub's inactivity policies.
