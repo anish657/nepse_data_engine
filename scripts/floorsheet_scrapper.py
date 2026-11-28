@@ -1,8 +1,9 @@
 """
 NEPSE Live Floorsheet Engine
 ============================
-Runs 10:30 -> 15:05 NPT, Monday to Friday (pre-session 10:30 + 10:45, regular 11:00-15:00,
-finalization 15:00-15:05). Every minute it scrapes ONLY the new floorsheet
+Runs 10:30 -> 15:05 NPT. No weekday / holiday calendar: a day is a trading day only when the floorsheet
+shows contract numbers dated today (YYYYMMDD prefix). Pre-session 10:30 + 10:45, regular 11:00-15:00,
+finalization 15:00-15:05. Every minute it scrapes ONLY the new floorsheet
 rows (SN | Contract No. | Symbol | Buyer | Seller | Qty | Rate | Amount), keeps them in a local
 SQLite file, and pushes two PostgreSQL tables (create them with market_tables.sql first):
 
@@ -21,7 +22,7 @@ SQLite file, and pushes two PostgreSQL tables (create them with market_tables.sq
 
 Run (venv active, common/db.py available for Postgres):
 
-    python floorsheet_engine.py                      # runs forever: sleeps outside Mon-Fri 11:00-15:05
+    python floorsheet_engine.py                      # runs forever: sleeps between sessions
     python floorsheet_engine.py --single-day         # today's session only, then exit
     python floorsheet_engine.py --no-db              # scrape + local store only
     python floorsheet_engine.py --timeframes 15m,1h  # only these candle timeframes
@@ -42,6 +43,12 @@ Pre-session + trading date (added)
 
 Behaviour
   - Started early? It waits for the 10:30 pre-session scrape, then 11:00 NPT. Never stops scraping between 11:00 and 15:05.
+  - Market-day detection (no weekday / holiday calendar): READ-ONLY probes of the floorsheet look for a contract
+    number dated today (NPT). 10:30-10:35: a probe every 2 min (they go on every 2 min until 11:00 once today's
+    contracts were seen = provisional trading day). At 11:00 a fresh confirmation check always runs: today's contract
+    found -> regular engine; none found -> no trading data today, scraping stops and the next detection is tomorrow
+    10:30. A failed check (browser / network / website error) is never read as "no trading": it is retried, and when
+    it stays unverifiable the regular engine runs and its own 11:05 rule (no_trading_today) decides.
   - New rows only: each contract is stored once (PRIMARY KEY on trade_date + contract_no; the
     floorsheet SN is stored too). The scraper walks pages only until it reaches stored rows.
   - Data finished (no new rows)? Re-check after 3s, 5s, 8s, then 1 minute. Still nothing ->
@@ -53,7 +60,7 @@ Behaviour
     1d candle and snapshot are written. Started late in the session? Same, from the first scrape.
   - After 15:05 NPT a completeness check re-reads the whole floorsheet, logs a WARNING for every
     trade the local store was missing (and stores it), then the last windows are finalized and
-    (unless --single-day) the engine sleeps until the next trading day.
+    (unless --single-day) the engine sleeps until the next day's pre-session.
   - Browser restarts log the contract no. / SN the scrape resumes after.
   - Cycles run at hh:mm:03 every minute, so a scrape (and the candle write) happens ~3s after every
     15m / 1h boundary; that first scrape's new trades are stamped into the window that just closed.
@@ -63,6 +70,7 @@ Needs: selenium, beautifulsoup4, sqlalchemy, tzdata, common/db.py, psycopg2 (bul
 
 import argparse
 import logging
+import math
 import re
 import sqlite3
 import sys
@@ -151,10 +159,13 @@ MARKET_CLOSE = dtime(15, 0)
 PRE_SESSION_SLOTS = (dtime(10, 30), dtime(10, 45))   # pre-session scrape times (real trades)
 PRE_SESSION_RETRY_WAITS_SECONDS = (5, 10, 20)        # page still on the previous day right after a slot -> re-check
 PRE_BUCKET = "PRE"                   # bucket15 / bucket60 label of pre-session trades (matches no candle window)
-TRADING_WEEKDAYS = {0, 1, 2, 3, 4}  # datetime.weekday(): Mon, Tue, Wed, Thu, Fri
-
-# Closed trading days (add NEPSE holidays here), e.g. {date(2026, 12, 25)}
-HOLIDAYS: set[date] = set()
+# No weekday / holiday calendar: the contract numbers on the floorsheet say whether today trades. If the page
+# still lists only earlier days at this time and nothing of today is stored, there is no session today.
+NO_TRADE_DECISION = dtime(11, 5)
+# Market-day detection: read-only probes (nothing is stored) that look for a contract dated today.
+EARLY_DETECTION_END = dtime(10, 35)    # probes start at PRE_SESSION_SLOTS[0] (10:30); the early window ends here
+DETECTION_INTERVAL_SECONDS = 120       # probe every 2 min; after 10:35 only while today is provisional, until 11:00
+CONFIRM_RETRY_WAITS_SECONDS = PRE_SESSION_RETRY_WAITS_SECONDS   # 11:00 check found nothing / failed -> re-check (5s / 10s / 20s)
 
 # (name, minutes, trades column). 'bucket1d' is not a real column: the 1d window is the whole trade_date.
 ALL_TIMEFRAMES = (("15m", 15, "bucket15"), ("1h", 60, "bucket60"), ("1d", 240, "bucket1d"))
@@ -189,13 +200,10 @@ def at(day: date, t: dtime) -> datetime:
     return datetime.combine(day, t, tzinfo=NPT)
 
 
-def is_trading_day(day: date) -> bool:
-    return day.weekday() in TRADING_WEEKDAYS and day not in HOLIDAYS
-
-
 def is_market_open(now: datetime | None = None) -> bool:
+    """Clock window only (11:00-15:00 NPT). Whether today trades at all is decided by the contract numbers."""
     now = (now or npt_now()).astimezone(NPT)
-    return is_trading_day(now.date()) and MARKET_OPEN <= now.time() < MARKET_CLOSE
+    return MARKET_OPEN <= now.time() < MARKET_CLOSE
 
 
 def contract_trade_date(contract_no: str) -> date | None:
@@ -226,7 +234,6 @@ def contract_date_counts(rows: list[dict]) -> Counter:
 
 class Phase(str, Enum):
     """Where `now` sits in the daily NPT timetable."""
-    NON_TRADING_DAY = "non_trading_day"
     WAIT_PRE_SESSION = "wait_pre_session"       # before 10:30
     PRE_SESSION_1 = "pre_session_1"             # 10:30 - 10:45
     PRE_SESSION_2 = "pre_session_2"             # 10:45 - 11:00
@@ -237,8 +244,6 @@ class Phase(str, Enum):
 
 def schedule_phase(now: datetime) -> Phase:
     now = now.astimezone(NPT)
-    if not is_trading_day(now.date()):
-        return Phase.NON_TRADING_DAY
     t = now.time()
     if t < PRE_SESSION_SLOTS[0]:
         return Phase.WAIT_PRE_SESSION
@@ -254,7 +259,6 @@ def schedule_phase(now: datetime) -> Phase:
 
 
 class MarketState(str, Enum):
-    NON_TRADING_DAY = "non_trading_day"
     NOT_STARTED = "not_started"                 # before the first trade of today / page not updated yet
     PRE_SESSION = "pre_session_trades"          # new trades arrived before 11:00
     REGULAR_SESSION = "regular_trades"          # new trades arrived 11:00 - 15:05
@@ -265,16 +269,14 @@ class MarketState(str, Enum):
 
 def classify_market_state(now: datetime, page_dates: Counter, banner_date: date | None,
                           new_rows: int, stored_today: int) -> MarketState:
-    """Combine ALL the evidence (clock, weekday / holiday, contract dates on the page, banner date, what was
+    """Combine ALL the evidence (clock, contract dates on the page, banner date, what was
     new this cycle, what is already stored) into one state. 'No new rows' alone never means 'closed'."""
     now = now.astimezone(NPT)
     today = now.date()
-    if not is_trading_day(today):
-        return MarketState.NON_TRADING_DAY
     t = now.time()
     close = dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE)
     if page_dates and today not in page_dates:
-        return MarketState.PREVIOUS_DAY_DATA            # contract numbers beat the banner and the system date
+        return MarketState.PREVIOUS_DAY_DATA            # also how a weekend / holiday shows up
     if not page_dates and stored_today == 0:
         # Empty / unreadable page and nothing stored: either the market has not produced a trade yet, or the
         # banner shows an old day. Only the clock can say which.
@@ -288,6 +290,28 @@ def classify_market_state(now: datetime, page_dates: Counter, banner_date: date 
     if t < PRE_SESSION_SLOTS[0]:
         return MarketState.NOT_STARTED
     return MarketState.NO_NEW_TRADES
+
+
+class Probe(str, Enum):
+    """Result of ONE read-only market-day check of the floorsheet."""
+    TODAY_FOUND = "today_found"                 # a valid contract number dated today (NPT) is on the page
+    NO_TODAY = "no_contract_dated_today"        # page read fine: empty, or only earlier days' / invalid contracts
+    FAILED = "check_failed"                     # browser / network / website error: says NOTHING about trading
+
+
+class DayStatus(str, Enum):
+    """Market-day state of the current NPT date (reset every session)."""
+    UNKNOWN = "unknown"                         # nothing decided yet
+    PROVISIONAL = "provisional_trading_day"     # early probe saw today's contracts; the 11:00 check still decides
+    CONFIRMED = "confirmed_trading_day"         # the 11:00 check (or today's stored trades) confirmed it
+    NO_TRADING = "no_trading_data_day"          # confirmed: no contract dated today at 11:00
+
+
+def classify_probe(today: date, rows: list[dict]) -> Probe:
+    """Pure decision from the raw rows of a successfully loaded page. Reuses contract_date_counts /
+    contract_trade_date: invalid contract numbers are ignored, an empty list is NO_TODAY, and earlier days'
+    contracts never count as today."""
+    return Probe.TODAY_FOUND if today in contract_date_counts(rows or []) else Probe.NO_TODAY
 
 
 def trade_bucket(seen_at: datetime, trade_date: date, minutes: int) -> str:
@@ -320,13 +344,10 @@ def window_schedule(day: date, minutes: int) -> list[tuple[datetime, datetime]]:
     ]
 
 
-def next_session_open(now: datetime) -> datetime:
-    """Open time of the next session that has not finished yet (today if still running)."""
-    for i in range(0, 30):
-        d = now.date() + timedelta(days=i)
-        if is_trading_day(d) and at(d, dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE)) > now:
-            return at(d, MARKET_OPEN)
-    return at(now.date() + timedelta(days=1), MARKET_OPEN)
+def next_session_start(now: datetime) -> datetime:
+    """First pre-session slot of tomorrow. Every calendar day is a candidate: a day without trades is found out
+    from the contract numbers inside run_session and costs one short wake-up."""
+    return at(now.date() + timedelta(days=1), PRE_SESSION_SLOTS[0])
 
 
 def boundary_stamp(loaded_at: datetime, last_ok: datetime | None) -> datetime:
@@ -1499,6 +1520,9 @@ class Engine:
         self.trade_date: date | None = None                         # trade date of the last good scrape
         self.last_result: ScrapeResult | None = None                # last good scrape (for state / pre-session retry)
         self.last_state: MarketState | None = None
+        self.day_status: DayStatus = DayStatus.UNKNOWN              # market-day detection state of today
+        self._probe_failures = 0                                    # consecutive failed detection probes
+        self._last_probe_slot: datetime | None = None               # early-probe slot that ran last (never repeated)
         self._seen: dict[date, set[str]] = {}                       # contract numbers already stored, per day
         self._prev_seed: dict[date, dict[str, Decimal]] = {}        # previous closes for brand-new symbols
 
@@ -1562,6 +1586,7 @@ class Engine:
         res = self.fetch_with_retry(expected)
         scrape_s = time.monotonic() - t_scrape
         if res is None:
+            self.last_state = None
             return None
 
         invalid: Counter = Counter()
@@ -1587,7 +1612,7 @@ class Engine:
                                                 len(self.seen_for(trade_date)))
 
         age = (res.loaded_at - res.asof).total_seconds()
-        if is_market_open(res.loaded_at) and age > STALE_BANNER_SECONDS:
+        if is_market_open(res.loaded_at) and self.last_state != MarketState.PREVIOUS_DAY_DATA and age > STALE_BANNER_SECONDS:
             log.warning("page 'As of' time is %.0fs old", age)
 
         log.info(
@@ -1608,16 +1633,23 @@ class Engine:
         now = npt_now()
         return not self.force and now >= at(now.date(), dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE))
 
+    def no_trading_today(self) -> bool:
+        """No session today, decided from the floorsheet itself: past NO_TRADE_DECISION the page still lists only
+        earlier days (no contract number dated today) and no trade of today is stored."""
+        now = npt_now()
+        return (not self.force and now >= at(now.date(), NO_TRADE_DECISION)
+                and self.last_state == MarketState.PREVIOUS_DAY_DATA and not self.seen_for(now.date()))
+
     def run_cycle(self) -> bool:
         inserted = self.scrape_and_sync()
         if inserted is None:
             return False
-        if inserted or not (self.force or is_market_open(npt_now())):
+        if inserted or self.no_trading_today() or not (self.force or is_market_open(npt_now())):
             return True
 
         # No new trades: re-check after 3s, 5s, 8s, then 1 minute.
         for wait in (*IDLE_WAITS_SECONDS, IDLE_FINAL_WAIT_SECONDS):
-            if self.market_over():
+            if self.market_over() or self.no_trading_today():
                 return True
             if not self.force:
                 close_dt = at(npt_now().date(), dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE))
@@ -1632,7 +1664,7 @@ class Engine:
         log.warning("no new trades after %s + %ss", "/".join(f"{w}s" for w in IDLE_WAITS_SECONDS),
                     IDLE_FINAL_WAIT_SECONDS)
         self.restart_browser()
-        if not self.market_over():
+        if not (self.market_over() or self.no_trading_today()):
             self.scrape_and_sync()
         return True
 
@@ -1797,6 +1829,8 @@ class Engine:
         """Started after the close of a trading day: one full scrape stores every trade of the day."""
         if self.scrape_and_sync() is None:
             log.error("catch-up scrape failed; today's trades were NOT stored")
+        elif self.last_state == MarketState.PREVIOUS_DAY_DATA:
+            log.info("floorsheet has no trades dated %s: not a trading day", npt_now().date())
 
     def finish(self, verify: bool = True) -> None:
         if verify and not self.force:
@@ -1814,6 +1848,102 @@ class Engine:
             if remaining <= 0:
                 return
             time.sleep(min(remaining, 30))
+
+    # ---- market-day detection ------------------------------------------
+    def _set_day_status(self, status: DayStatus, why: str) -> None:
+        if status != self.day_status:
+            log.info("market day: %s -> %s (%s)", self.day_status.value, status.value, why)
+            self.day_status = status
+
+    def probe_market_day(self, today: date) -> Probe:
+        """READ-ONLY look at page 1 of the floorsheet (nothing is stored): is any contract number dated `today`?
+        A page that loaded but has none (empty, or earlier days only) is NO_TODAY. Any browser / network / website
+        error is FAILED - never NO_TODAY: the first failure reloads the page, later ones restart Chrome."""
+        try:
+            pager = self.get_pager()
+            pager.refresh()
+            rows = pager.read_page() if pager.has_rows() else []
+        except Exception as e:
+            self._probe_failures += 1
+            log.warning("market-day check failed (%d in a row): %s", self._probe_failures, e)
+            if self.pager is not None:
+                if self._probe_failures == 1:
+                    self.pager.invalidate()
+                else:
+                    self.restart_browser()
+            return Probe.FAILED
+        self._probe_failures = 0
+        return classify_probe(today, rows)
+
+    def provisional_check(self, today: date) -> None:
+        """Early probe (10:30 -> ...). A hit makes today a provisional trading day; a miss or a failure decides
+        nothing (the 11:00 confirmation is the only place that can declare a no-trading day)."""
+        res = self.probe_market_day(today)
+        if res == Probe.TODAY_FOUND:
+            self._set_day_status(DayStatus.PROVISIONAL, f"contract dated {today} on the floorsheet")
+        elif res == Probe.NO_TODAY:
+            log.info("early check: no contract dated %s yet; not a holiday verdict, waiting for the %s confirmation",
+                     today, MARKET_OPEN.strftime("%H:%M"))
+
+    def _next_probe_time(self, today: date) -> datetime | None:
+        """Next early-probe time (10:30:03, 10:32:03, ...) at or after now; None when no probe is due before 11:00.
+        Up to EARLY_DETECTION_END every day; after it only while today is provisional."""
+        start = at(today, PRE_SESSION_SLOTS[0]) + timedelta(seconds=SCRAPE_SECOND)
+        elapsed = (npt_now() - start).total_seconds()
+        k = 0 if elapsed <= 0 else math.ceil(elapsed / DETECTION_INTERVAL_SECONDS)
+        t = start + timedelta(seconds=k * DETECTION_INTERVAL_SECONDS)
+        while self._last_probe_slot is not None and t <= self._last_probe_slot:
+            t += timedelta(seconds=DETECTION_INTERVAL_SECONDS)      # a slot is probed once
+        if t >= at(today, MARKET_OPEN):
+            return None
+        if t > at(today, EARLY_DETECTION_END) and self.day_status != DayStatus.PROVISIONAL:
+            return None
+        return t
+
+    def _wait_with_detection(self, today: date, deadline: datetime) -> None:
+        """_sleep_until(deadline) that runs the early probes that fall due on the way (never when --force)."""
+        while True:
+            nxt = None if self.force else self._next_probe_time(today)
+            if nxt is None or nxt >= deadline:
+                self._sleep_until(deadline)
+                return
+            self._sleep_until(nxt)
+            self._last_probe_slot = nxt
+            self.provisional_check(today)
+
+    def _provisional_from_last_scrape(self, today: date) -> None:
+        """A pre-session scrape that read today's contracts is the same evidence as an early probe."""
+        res = self.last_result
+        if (self.day_status == DayStatus.UNKNOWN and res is not None and res.loaded_at is not None
+                and res.loaded_at.astimezone(NPT).date() == today and today in res.page_dates):
+            self._set_day_status(DayStatus.PROVISIONAL, f"pre-session scrape read contracts dated {today}")
+
+    def confirm_market_day(self, today: date) -> bool:
+        """Final market-day check at the 11:00 open (or at once on a later start). ALWAYS runs a fresh check, whatever
+        the provisional state. True = run the regular engine, False = confirmed no trading data today (stop).
+          - contract dated today found                      -> CONFIRMED
+          - nothing found / failed on every try, but today's contracts are already in the local store -> CONFIRMED
+          - last check read the page and found no contract dated today -> NO_TRADING (False)
+          - last check FAILED -> unverifiable: NOT declared a no-trading day; True, the regular engine runs and the
+            11:05 rule (no_trading_today) decides from its own scrapes."""
+        res = Probe.FAILED
+        for wait in (0, *CONFIRM_RETRY_WAITS_SECONDS):
+            if wait:
+                time.sleep(wait)
+            res = self.probe_market_day(today)
+            if res == Probe.TODAY_FOUND:
+                self._set_day_status(DayStatus.CONFIRMED, f"{MARKET_OPEN.strftime('%H:%M')} check found a contract dated {today}")
+                return True
+            log.info("confirmation check: %s (contract dated %s not seen); re-checking", res.value, today)
+        if self.seen_for(today):
+            self._set_day_status(DayStatus.CONFIRMED, f"{len(self.seen_for(today))} trade(s) of {today} are already stored")
+            return True
+        if res == Probe.FAILED:
+            log.error("market-day confirmation could not be verified (website / network failure); NOT declaring a "
+                      "no-trading day - the regular engine continues and decides at %s", NO_TRADE_DECISION.strftime("%H:%M"))
+            return True
+        self._set_day_status(DayStatus.NO_TRADING, f"no contract dated {today} on the floorsheet at confirmation")
+        return False
 
     def pre_session_cycle(self) -> bool:
         """One pre-session scrape. Returns False when the scrape itself failed (slot not marked done).
@@ -1849,11 +1979,12 @@ class Engine:
                 continue
             if npt_now() < slot_dt:
                 self.browser.get()                      # have Chrome ready
-                self._sleep_until(slot_dt + timedelta(seconds=SCRAPE_SECOND))
+                self._wait_with_detection(today, slot_dt + timedelta(seconds=SCRAPE_SECOND))
                 log.info("pre-session %s scrape", label)
             else:
                 log.info("pre-session %s is already past: one catch-up scrape", label)
             if self.pre_session_cycle():
+                self._provisional_from_last_scrape(today)
                 for s_ in PRE_SESSION_SLOTS:            # one scrape covers every slot that has already started
                     if at(today, s_) <= npt_now():
                         self.store.mark_presession_done(today, s_.strftime("%H:%M"))
@@ -1863,6 +1994,8 @@ class Engine:
     def run_session(self, once: bool = False) -> None:
         """One trading session: pre-session 10:30 + 10:45, regular 11:00-15:00, final scrapes until 15:05."""
         today = npt_now().date()
+        self.day_status = DayStatus.UNKNOWN             # market-day detection starts fresh every session
+        self._last_probe_slot = None
         self.store.purge(today)
         self.settle_old_days()
 
@@ -1873,10 +2006,6 @@ class Engine:
 
         close_dt = at(today, dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE))
         if not self.force:
-            if not is_trading_day(today):
-                log.info("%s is not a trading day (Mon-Fri only); nothing to do", today)
-                self.finish()
-                return
             if npt_now() >= close_dt:
                 log.info("market closed for today; catch-up scrape of the full floorsheet")
                 self.catch_up()                 # the catch-up is itself a full walk: no second check needed
@@ -1887,9 +2016,14 @@ class Engine:
                 self.pre_session_phase(today)
             if npt_now() < open_dt:
                 log.info("waiting for the market to open at %s NPT", MARKET_OPEN)
-                self._sleep_until(open_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
+                self._wait_with_detection(today, open_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
                 self.browser.get()              # have Chrome ready
-                self._sleep_until(open_dt)
+                self._wait_with_detection(today, open_dt)
+            if not self.confirm_market_day(today):      # 11:00 (or late start): contract dates must confirm today
+                log.info("no contract dated %s on the floorsheet at confirmation: no trading data today; scraping "
+                         "stopped for %s, next detection tomorrow %s NPT", today, today, PRE_SESSION_SLOTS[0].strftime("%H:%M"))
+                self.finish(verify=False)
+                return
 
         log.info("floorsheet engine running (force=%s, db=%s)", self.force, self.sink is not None)
         phase = None
@@ -1904,6 +2038,11 @@ class Engine:
                 self.run_cycle()
             except Exception:
                 log.exception("unexpected error in cycle; continuing")
+            if self.no_trading_today():
+                self._set_day_status(DayStatus.NO_TRADING, f"no trades dated {today} after {NO_TRADE_DECISION.strftime('%H:%M')}")
+                log.info("floorsheet has no trades dated %s after %s NPT: not a trading day; nothing to do",
+                         today, NO_TRADE_DECISION.strftime("%H:%M"))
+                break
             if once:
                 break
             ref_start = cycle_wall
@@ -1915,17 +2054,17 @@ class Engine:
             if pause > 0:
                 time.sleep(pause)
 
-        log.info("market closed (after %s NPT); finalizing", close_dt.strftime("%H:%M"))
+        log.info("session over; finalizing")
         self.finish()
 
     def run(self, once: bool = False, single_day: bool = False) -> None:
-        """Session after session: sleeps through nights, weekends and holidays."""
+        """Session after session: sleeps through the nights; a day without trades ends itself early."""
         while True:
             self.run_session(once)
             if once or single_day or self.force:
                 return
-            nxt = next_session_open(npt_now())
-            log.info("next session opens %s NPT", nxt.strftime("%a %Y-%m-%d %H:%M"))
+            nxt = next_session_start(npt_now())
+            log.info("next session check %s NPT", nxt.strftime("%a %Y-%m-%d %H:%M"))
             self._sleep_until(nxt - timedelta(seconds=2 * START_BROWSER_BEFORE_OPEN_SECONDS))
 
 
