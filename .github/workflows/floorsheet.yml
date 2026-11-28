@@ -1,0 +1,70 @@
+name: NEPSE Floorsheet Engine
+
+on:
+  schedule:
+    # 04:15 UTC = 10:00 NPT (UTC+5:45), every day. The engine itself waits for the 10:30 pre-session,
+    # decides from the contract numbers whether today trades, and exits at ~15:05 NPT (09:20 UTC).
+    - cron: "15 4 * * *"
+  workflow_dispatch:        # manual "Run workflow" button
+
+# Never run two engines at once; a late/duplicate run waits instead of killing the live one.
+concurrency:
+  group: floorsheet-engine
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write            # lets the keep-alive step re-enable the schedule
+
+jobs:
+  run-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345    # GitHub hard limit is 360; 10:00 -> 15:05 NPT is ~5h05m
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write .env from secret
+        run: printf '%s\n' "$ENV_FILE" > .env
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+
+      # Resume point if the job is cancelled / restarted mid-session (Postgres stays the source of truth).
+      - name: Restore local SQLite store
+        uses: actions/cache/restore@v4
+        with:
+          path: scripts/floorsheet_local.db*
+          key: floorsheet-db-${{ github.run_id }}
+          restore-keys: floorsheet-db-
+
+      - name: Run floorsheet engine
+        env:
+          TZ: Asia/Kathmandu
+          PYTHONUNBUFFERED: "1"
+        run: python scripts/floorsheet_scrapper.py --single-day
+
+      - name: Save local SQLite store
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: scripts/floorsheet_local.db*
+          key: floorsheet-db-${{ github.run_id }}
+
+  # GitHub disables scheduled workflows after 60 days without repo activity; this keeps it alive.
+  keepalive:
+    runs-on: ubuntu-latest
+    needs: run-engine
+    if: always()
+    steps:
+      - name: Re-enable schedule
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/floorsheet.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
