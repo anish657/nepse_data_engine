@@ -8,13 +8,14 @@ close_database_connection, build_database_url.
 """
 
 import logging
-import os
 import re
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
+
+from common.config import settings
 
 log = logging.getLogger(__name__)
 
@@ -84,12 +85,18 @@ def build_database_url(raw: str) -> URL:
     )
 
 
-DATABASE_URL = build_database_url(os.getenv("DATABASE_URL", ""))
+# settings.DATABASE_URL comes from the real environment (GitHub Actions secret) or, locally,
+# from <project>/.env (pydantic-settings, see common/config.py).
+DATABASE_URL = build_database_url(settings.DATABASE_URL)
 
 engine = create_engine(
     DATABASE_URL,
+    pool_size=settings.DB_POOL_SIZE,
+    max_overflow=settings.DB_MAX_OVERFLOW,
+    pool_timeout=settings.DB_POOL_TIMEOUT,
+    pool_recycle=settings.DB_POOL_RECYCLE,
+    echo=settings.DB_ECHO,
     pool_pre_ping=True,
-    pool_recycle=1800,
 )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
