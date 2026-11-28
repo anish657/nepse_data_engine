@@ -1,0 +1,63 @@
+name: NEPSE Signal Calculator Engine
+
+on:
+  schedule:
+    # 04:15 UTC = 10:00 NPT (UTC+5:45).
+    # Signal_calculator.py handles its own 10:25 wake, market processing,
+    # 15:35 idle transition, and trading-day/holiday decisions.
+    - cron: "15 4 * * *"
+  workflow_dispatch: # Manual "Run workflow" button
+
+# Never run two engines at once. A duplicate run waits rather than cancelling
+# the currently running engine.
+concurrency:
+  group: nepse-signal-calculator-engine
+  cancel-in-progress: false
+
+
+permissions:
+  contents: read
+  actions: write # used by the keep-alive step to re-enable the workflow
+
+
+jobs:
+  run-engine:
+    runs-on: ubuntu-latest
+    environment: production # must match the GitHub Environment storing ENV_FILE
+    timeout-minutes: 350 # 10:00 NPT to 15:35 NPT is 335 minutes; margin included
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write .env from secret
+        run: printf '%s\n' "$ENV_FILE" > .env
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+
+      - name: Run Signal Calculator scheduler
+        env:
+          TZ: Asia/Kathmandu
+          PYTHONUNBUFFERED: "1"
+        run: python Signal_calculator.py --run
+
+  # Attempt to re-enable the workflow if GitHub has disabled its schedule.
+  # This does not guarantee protection against GitHub's inactivity policies.
+  keepalive:
+    runs-on: ubuntu-latest
+    needs: run-engine
+    if: always()
+    steps:
+      - name: Re-enable scheduled workflow
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/signal_calculator.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
