@@ -11,6 +11,8 @@ selenium>=4.6,<5            # 4.6+ finds chromedriver itself (webdriver-manager 
 beautifulsoup4
 lxml
 
+APScheduler>=3.10,<4.0
+
 # ---- HTTP ----
 httpx
 requests
@@ -33,6 +35,7 @@ ipykernel
 # ---- Other integrations ----
 snowflake-connector-python[pandas]
 webdriver-manager
+
 
 # ---- Tests ----
 pytest
