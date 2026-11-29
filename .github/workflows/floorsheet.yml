@@ -5,7 +5,8 @@ on:
     # 04:15 UTC = 10:00 NPT (UTC+5:45), every day. The engine itself waits for the 10:30 pre-session,
     # decides from the contract numbers whether today trades, and exits at ~15:05 NPT (09:20 UTC).
     - cron: "15 4 * * *"
-  workflow_dispatch:        # manual "Run workflow" button
+  workflow_dispatch:        # manual "Run workflow" button. Started more than 45 min before 10:30 NPT (i.e. before
+                            # 09:45 NPT) the engine exits at once instead of idling until the job timeout.
 
 # Never run two engines at once; a late/duplicate run waits instead of killing the live one.
 concurrency:
@@ -14,7 +15,7 @@ concurrency:
 
 permissions:
   contents: read
-  actions: write            # lets the keep-alive step re-enable the schedule
+  actions: write            # lets the keep-alive step re-enable the schedule (and read this run's start time)
 
 jobs:
   run-engine:
@@ -38,26 +39,70 @@ jobs:
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
 
+      # First thing in the log: how was this run started, and what time is it in UTC and NPT?
+      # (Python log timestamps are LOCAL time = NPT only because TZ=Asia/Kathmandu is set on the run step.)
+      - name: Log run context (event, UTC and NPT)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
+        run: |
+          started="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" --jq .run_started_at 2>/dev/null || true)"
+          [ -n "$started" ] || started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "RUN_STARTED_AT=${started}" >> "$GITHUB_ENV"
+          echo "event            : ${GITHUB_EVENT_NAME} (cron: ${RUN_SCHEDULE_CRON:--})"
+          echo "run id / attempt : ${GITHUB_RUN_ID} / ${GITHUB_RUN_ATTEMPT}   actor: ${GITHUB_ACTOR}   ref: ${GITHUB_REF_NAME}"
+          echo "run_started_at   : ${started}"
+          echo "now (UTC)        : $(date -u '+%Y-%m-%d %H:%M:%S')"
+          echo "now (NPT)        : $(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M:%S')"
+
       # Resume point if the job is cancelled / restarted mid-session (Postgres stays the source of truth).
-      - name: Restore local SQLite store
+      # ONLY the verified single-file snapshot written by the engine is cached - never the live db / -wal / -shm
+      # (those are copied at different instants and mismatch -> "btreeInitPage() returns error code 11").
+      # New key prefix (snap-v2): the old floorsheet-db-* caches may hold inconsistent files and are never restored.
+      - name: Restore local SQLite snapshot
         uses: actions/cache/restore@v4
         with:
-          path: scripts/floorsheet_local.db*
-          key: floorsheet-db-${{ github.run_id }}
-          restore-keys: floorsheet-db-
+          path: scripts/cache/floorsheet_local.snapshot.db
+          key: floorsheet-snap-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: floorsheet-snap-v2-
 
       - name: Run floorsheet engine
         env:
           TZ: Asia/Kathmandu
           PYTHONUNBUFFERED: "1"
+          RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
         run: python scripts/floorsheet_scrapper.py --single-day
 
-      - name: Save local SQLite store
+      # Gate for the cache: integrity_check on the snapshot file and no -wal/-shm/-journal next to it.
+      - name: Verify snapshot before caching
+        id: snapshot
         if: always()
+        env:
+          TZ: Asia/Kathmandu
+        run: |
+          if python scripts/floorsheet_scrapper.py --verify-snapshot; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::no clean snapshot to cache; the previous cache entry stays the resume point"
+          fi
+
+      - name: Save local SQLite snapshot
+        if: always() && steps.snapshot.outputs.ok == 'true'
         uses: actions/cache/save@v4
         with:
-          path: scripts/floorsheet_local.db*
-          key: floorsheet-db-${{ github.run_id }}
+          path: scripts/cache/floorsheet_local.snapshot.db
+          key: floorsheet-snap-v2-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # The runner is thrown away after the job: keep quarantined (corrupt) files as an artifact for debugging.
+      - name: Upload quarantined SQLite files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: floorsheet-corrupt-db-${{ github.run_id }}-${{ github.run_attempt }}
+          path: scripts/floorsheet_local.db.corrupt_*
+          if-no-files-found: ignore
+          retention-days: 14
 
   # GitHub disables scheduled workflows after 60 days without repo activity; this keeps it alive.
   keepalive:

@@ -44,6 +44,11 @@ Pre-session + trading date (added)
 
 Behaviour
   - Started early? It waits for the 10:30 pre-session scrape, then 11:00 NPT. Never stops scraping between 11:00 and 15:05.
+    With --single-day (CI) a start more than --max-wait-minutes (default 45) before 10:30 NPT exits at once instead of
+    idling: a manual dispatch at night must not burn the job timeout. The scheduled 10:00 NPT run is unaffected.
+  - Local store durability: WAL is checkpointed (TRUNCATE) at the end of the session and on every clean shutdown
+    (SIGINT / SIGTERM included); a verified single-file snapshot (<db dir>/cache/<db stem>.snapshot.db) is written
+    every SNAPSHOT_INTERVAL_SECONDS and at shutdown - that snapshot, never the live db/-wal/-shm, is what CI caches.
   - Market-day detection (no weekday / holiday calendar): READ-ONLY probes of the floorsheet look for a contract
     number dated today (NPT). 10:30-10:35: a probe every 2 min (they go on every 2 min until 11:00 once today's
     contracts were seen = provisional trading day). At 11:00 a fresh confirmation check always runs: today's contract
@@ -74,8 +79,11 @@ import logging
 import os
 import math
 import re
+import shutil
+import signal
 import sqlite3
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -144,6 +152,12 @@ GAP_SECONDS = 240                   # gap between good cycles that makes spanned
 LOCAL_DB_PATH = Path(__file__).with_name("floorsheet_local.db")
 RETENTION_DAYS = 3
 SQLITE_CHUNK = 400
+SNAPSHOT_INTERVAL_SECONDS = 900      # verified cache snapshot at most this often (CI cache source)
+CHECKPOINT_ATTEMPTS = 3              # wal_checkpoint(TRUNCATE) retries when another connection holds the WAL
+
+# CI safety: --single-day refuses to idle longer than this before the first pre-session slot (10:30 NPT).
+# 45 min => the earliest accepted start is 09:45 NPT; the scheduled run starts 10:00 NPT.
+MAX_WAIT_BEFORE_FIRST_SLOT_MINUTES = 45
 
 # Postgres
 PREVIOUS_CLOSE_LOOKBACK_DAYS = 10  # _PREVIOUS_CLOSES only looks this far back (raise it across long holidays)
@@ -440,22 +454,100 @@ class ScrapeResult:
 # 4. LOCAL STORE (SQLite)
 # ==============================================================
 
+def default_snapshot_path(db_path: Path | str) -> Path:
+    """CI cache copy of the local DB: <db dir>/cache/<db stem>.snapshot.db - ONE plain file, never -wal / -shm."""
+    p = Path(db_path)
+    return p.parent / "cache" / f"{p.stem}.snapshot.db"
+
+
+def sqlite_sidecars(path: Path | str) -> list[Path]:
+    """Files SQLite keeps next to a database while it is open / mid-write."""
+    return [Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+
+
+def verify_sqlite_file(path: Path | str, full: bool = True) -> tuple[bool, str]:
+    """Open a SQLite file READ-ONLY and run PRAGMA integrity_check (full) or quick_check. -> (ok, detail)."""
+    p = Path(path)
+    if not p.is_file():
+        return False, "file missing"
+    if p.stat().st_size == 0:
+        return False, "file is empty"
+    con = None
+    try:
+        con = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+        rows = con.execute("PRAGMA integrity_check" if full else "PRAGMA quick_check").fetchall()
+        if len(rows) == 1 and rows[0][0] == "ok":
+            return True, "ok"
+        shown = "; ".join(str(r[0]) for r in rows[:3]) or "no result"
+        return False, shown + (f" ... (+{len(rows) - 3} more problem line(s))" if len(rows) > 3 else "")
+    except sqlite3.Error as exc:
+        return False, str(exc)
+    finally:
+        if con is not None:
+            con.close()
+
+
 class LocalStore:
     """Local, restart-safe state: the trades seen today, which of them are
-    already pushed to Postgres, which windows are closed / partial."""
+    already pushed to Postgres, which windows are closed / partial.
 
-    def __init__(self, path: Path | str):
+    Durability model (CI): the live db (+ -wal / -shm) is NEVER cached. A verified single-file snapshot is
+    written with SQLite's online-backup API and swapped in atomically; the next run restores only that."""
+
+    def __init__(self, path: Path | str, snapshot_path: Path | str | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.snapshot_path = Path(snapshot_path) if snapshot_path else default_snapshot_path(self.path)
+        self._pending_salvage: Path | None = None      # quarantined DB whose rows may still be recoverable
+        self._last_snapshot_at = float("-inf")         # time.monotonic() of the last snapshot attempt
+        self._closed = False
+        self._restore_from_snapshot()
         self.con = self._connect_checked()
         self._create_schema()
+        self._salvage_pending()
+
+    # ---- start-up: restore / open / quarantine -------------------------
+    def _restore_from_snapshot(self) -> None:
+        """CI start: the runner has no live DB, only the cached snapshot. Restore it only if (a) no live DB exists
+        and (b) the snapshot passes a full integrity_check. A live DB is never overwritten, and -wal / -shm files
+        that have no main DB are stale leftovers: they are set aside, never paired with a restored file."""
+        if self.path.exists():
+            if self.snapshot_path.exists():
+                log.info("local DB %s already present; cached snapshot %s not restored", self.path, self.snapshot_path)
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for side in sqlite_sidecars(self.path):
+            if side.exists():
+                target = Path(str(side) + f".orphan_{stamp}")
+                os.replace(side, target)
+                log.warning("stale SQLite sidecar without a main DB set aside: %s", target)
+        if not self.snapshot_path.exists():
+            log.info("no local DB and no cached snapshot: starting with an empty cache")
+            return
+        ok, detail = verify_sqlite_file(self.snapshot_path, full=True)
+        if not ok:
+            target = Path(str(self.path) + f".corrupt_{stamp}.snapshot")
+            os.replace(self.snapshot_path, target)
+            log.error("cached snapshot FAILED integrity_check (%s); not restored. Preserved as %s", detail, target)
+            self._pending_salvage = target
+            return
+        tmp = self.path.with_name(self.path.name + ".restore.tmp")
+        shutil.copy2(self.snapshot_path, tmp)
+        ok, detail = verify_sqlite_file(tmp, full=False)       # the copy itself must be clean too
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"snapshot copy to {self.path} is not a clean database ({detail}); stopping safely")
+        os.replace(tmp, self.path)
+        log.info("restored verified snapshot %s -> %s (integrity_check ok, %.1f MB)",
+                 self.snapshot_path, self.path, self.path.stat().st_size / 1e6)
 
     def _connect_checked(self) -> sqlite3.Connection:
         """Open SQLite safely; quarantine a malformed local cache and start fresh.
 
         The corrupt database is preserved (with WAL/SHM sidecars if present) for
         later forensic/recovery attempts. This local DB is a cache; PostgreSQL is
-        the durable store. Never silently delete the damaged file.
+        the durable store. Never silently delete the damaged file. Readable rows of the damaged file are
+        merged into the new cache when (and only when) every table could be read completely (_salvage_pending).
         """
         con = sqlite3.connect(str(self.path), timeout=30)
         con.execute("PRAGMA busy_timeout=30000")
@@ -465,12 +557,13 @@ class LocalStore:
                 con.execute("PRAGMA journal_mode=WAL")
                 con.execute("PRAGMA synchronous=FULL")
                 con.execute("PRAGMA temp_store=MEMORY")
+                log.info("SQLite quick_check on %s: ok", self.path)
                 return con
             detail = result[0] if result else "quick_check returned no result"
         except sqlite3.DatabaseError as exc:
             detail = str(exc)
         con.close()
-        self._quarantine_corrupt_files(detail)
+        self._pending_salvage = self._quarantine_corrupt_files(detail)
         con = sqlite3.connect(str(self.path), timeout=30)
         con.execute("PRAGMA busy_timeout=30000")
         con.execute("PRAGMA journal_mode=WAL")
@@ -478,10 +571,17 @@ class LocalStore:
         con.execute("PRAGMA temp_store=MEMORY")
         return con
 
-    def _quarantine_corrupt_files(self, reason: str) -> None:
-        """Rename corrupt SQLite files rather than deleting them."""
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log.error("SQLite integrity check failed (%s). Quarantining local DB and rebuilding cache.", reason)
+    def _quarantine_corrupt_files(self, reason: str) -> Path | None:
+        """Rename corrupt SQLite files rather than deleting them. Returns the quarantined main file (or None)."""
+        base = datetime.now().strftime("%Y%m%d_%H%M%S")
+        lines = str(reason).splitlines() or [str(reason)]
+        short = "; ".join(lines[:3]) + (f" ... (+{len(lines) - 3} more problem line(s))" if len(lines) > 3 else "")
+        log.error("SQLite integrity check failed (%s). Quarantining local DB and rebuilding cache.", short)
+        stamp, n = base, 0
+        while any(Path(str(self.path) + f".corrupt_{stamp}" + suffix).exists() for suffix in ("", "-wal", "-shm")):
+            n += 1
+            stamp = f"{base}_{n}"                       # never overwrite an earlier preserved file
+        main_target: Path | None = None
         for suffix in ("", "-wal", "-shm"):
             source = Path(str(self.path) + suffix)
             if source.exists():
@@ -489,9 +589,139 @@ class LocalStore:
                 try:
                     os.replace(source, target)
                     log.warning("Preserved damaged SQLite file: %s", target)
+                    if suffix == "":
+                        main_target = target
                 except OSError as exc:
                     log.exception("Could not quarantine %s: %s", source, exc)
                     raise RuntimeError(f"Unable to preserve corrupted SQLite file {source}; stopping safely") from exc
+        return main_target
+
+    def _salvage_pending(self) -> None:
+        """Merge the readable rows of a just-quarantined DB into the fresh cache (all-or-nothing, see _salvage_from)."""
+        src, self._pending_salvage = self._pending_salvage, None
+        if src is None or not src.exists():
+            return
+        try:
+            self._salvage_from(src)
+        except Exception:
+            log.exception("salvage from %s failed; continuing with an empty cache (damaged file stays preserved)", src)
+
+    def _salvage_from(self, src: Path) -> None:
+        """Valid cached trades must not be thrown away silently. Work on a COPY (the preserved file stays untouched):
+        read every table straight from its table b-tree (NOT INDEXED, so index-only damage cannot hurt) and merge
+        them in one transaction - but only if EVERY table was read completely. A partial trades table would leave
+        silent gaps in already-closed candle windows, so then nothing is merged and the cache is rebuilt from the
+        floorsheet (the damaged file is kept). The -shm file is never copied: SQLite rebuilds it from the WAL."""
+        tables = ("trades", "closed_windows", "partial_windows", "meta")
+        with tempfile.TemporaryDirectory(prefix="floorsheet_salvage_") as tmp:
+            work = Path(tmp) / "salvage.db"
+            shutil.copy2(src, work)
+            wal = Path(str(src) + "-wal")
+            if wal.exists():
+                shutil.copy2(wal, Path(str(work) + "-wal"))
+            old = sqlite3.connect(str(work), timeout=30)
+            try:
+                collected: dict[str, tuple[list[str], list[tuple]]] = {}
+                for t in tables:
+                    try:
+                        src_cols = [r[1] for r in old.execute(f"PRAGMA table_info({t})")]
+                        dst_cols = [r[1] for r in self.con.execute(f"PRAGMA table_info({t})")]
+                        cols = [c for c in dst_cols if c in src_cols]
+                        rows = old.execute(f"SELECT {','.join(cols)} FROM {t} NOT INDEXED").fetchall() if cols else []
+                    except sqlite3.DatabaseError as exc:
+                        log.error("salvage: table %s is not completely readable (%s); NOTHING merged - the cache is "
+                                  "rebuilt from the floorsheet. Damaged file kept: %s", t, exc, src)
+                        return
+                    collected[t] = (cols, rows)
+            finally:
+                old.close()
+        counts = {}
+        try:
+            with self.con:
+                for t, (cols, rows) in collected.items():
+                    if not rows:
+                        counts[t] = 0
+                        continue
+                    before = self.con.total_changes
+                    self.con.executemany(
+                        f"INSERT OR IGNORE INTO {t} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", rows)
+                    counts[t] = self.con.total_changes - before
+        except sqlite3.Error as exc:
+            log.error("salvage: merge failed (%s); rolled back, cache rebuilt from the floorsheet. Damaged file kept: %s",
+                      exc, src)
+            return
+        log.warning("salvage: recovered %d trade(s), %d closed + %d partial window(s), %d meta row(s) from %s "
+                    "(every table was fully readable; the damage was outside the table data)",
+                    counts["trades"], counts["closed_windows"], counts["partial_windows"], counts["meta"], src)
+
+    # ---- durability: checkpoint / snapshot / clean shutdown -------------
+    def checkpoint(self, reason: str = "") -> bool:
+        """PRAGMA wal_checkpoint(TRUNCATE): move every committed WAL frame into the main file and empty the WAL."""
+        tag = f" [{reason}]" if reason else ""
+        for attempt in range(1, CHECKPOINT_ATTEMPTS + 1):
+            try:
+                busy, wal_pages, moved = self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error as exc:
+                log.error("WAL checkpoint(TRUNCATE)%s failed: %s", tag, exc)
+                return False
+            if busy == 0:
+                wal = Path(str(self.path) + "-wal")
+                log.info("WAL checkpoint(TRUNCATE)%s ok: busy=0 wal_pages=%s checkpointed_pages=%s wal_file=%s bytes",
+                         tag, wal_pages, moved, wal.stat().st_size if wal.exists() else 0)
+                return True
+            log.warning("WAL checkpoint(TRUNCATE)%s busy (attempt %d/%d)", tag, attempt, CHECKPOINT_ATTEMPTS)
+            time.sleep(0.5 * attempt)
+        log.error("WAL checkpoint(TRUNCATE)%s did not complete; the WAL stays and is replayed on the next open", tag)
+        return False
+
+    def snapshot(self, reason: str = "") -> bool:
+        """Write a VERIFIED, single-file copy of the live DB for the CI cache. Built beside the target with SQLite's
+        online-backup API (a consistent view that includes the WAL), converted to journal_mode=DELETE, checked with
+        PRAGMA integrity_check, fsynced, then swapped in atomically. Any problem keeps the previous snapshot."""
+        tag = f" [{reason}]" if reason else ""
+        self._last_snapshot_at = time.monotonic()
+        tmp = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")
+        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def wipe() -> None:
+            for f in (tmp, *sqlite_sidecars(tmp)):
+                f.unlink(missing_ok=True)
+
+        wipe()
+        try:
+            dest = sqlite3.connect(str(tmp), timeout=30)
+            try:
+                self.con.backup(dest)
+            finally:
+                dest.close()
+            dest = sqlite3.connect(str(tmp), timeout=30)       # reopen: the header may still say "WAL"
+            try:
+                mode = dest.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                rows = dest.execute("PRAGMA integrity_check").fetchall()
+                trades = dest.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+            finally:
+                dest.close()
+            left = [f.name for f in sqlite_sidecars(tmp) if f.exists()]
+            if len(rows) != 1 or rows[0][0] != "ok" or str(mode).lower() != "delete" or left:
+                log.error("cache snapshot%s REJECTED (integrity_check=%s, journal_mode=%s, sidecars=%s); "
+                          "previous snapshot kept", tag, [r[0] for r in rows[:3]], mode, left)
+                wipe()
+                return False
+            with open(tmp, "rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.snapshot_path)
+            log.info("cache snapshot%s written: %s (%d trade row(s), %.1f MB, integrity_check ok, single file)",
+                     tag, self.snapshot_path, trades, self.snapshot_path.stat().st_size / 1e6)
+            return True
+        except Exception:
+            log.exception("cache snapshot%s failed; previous snapshot kept", tag)
+            wipe()
+            return False
+
+    def maybe_snapshot(self) -> None:
+        """Periodic snapshot: first call right away, then every SNAPSHOT_INTERVAL_SECONDS."""
+        if time.monotonic() - self._last_snapshot_at >= SNAPSHOT_INTERVAL_SECONDS:
+            self.snapshot("periodic")
 
     def _create_schema(self) -> None:
         self.con.executescript("""
@@ -722,13 +952,14 @@ class LocalStore:
                 self.con.close()
             except Exception:
                 pass
-            self._quarantine_corrupt_files(str(exc))
+            self._pending_salvage = self._quarantine_corrupt_files(str(exc))
             self.con = sqlite3.connect(str(self.path), timeout=30)
             self.con.execute("PRAGMA busy_timeout=30000")
             self.con.execute("PRAGMA journal_mode=WAL")
             self.con.execute("PRAGMA synchronous=FULL")
             self.con.execute("PRAGMA temp_store=MEMORY")
             self._create_schema()
+            self._salvage_pending()
             with self.con:
                 self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
                 self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
@@ -736,7 +967,24 @@ class LocalStore:
                 self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
 
     def close(self) -> None:
-        self.con.close()
+        """Clean shutdown (idempotent): checkpoint + truncate the WAL, write a verified snapshot, close the
+        connection, then confirm no WAL is left behind."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.checkpoint("shutdown")
+            self.snapshot("shutdown")
+        except Exception:
+            log.exception("clean-shutdown steps failed")
+        finally:
+            try:
+                self.con.close()
+            except Exception:
+                log.exception("closing the local SQLite connection failed")
+        wal = Path(str(self.path) + "-wal")
+        log.info("local SQLite store closed (wal_file=%s)",
+                 f"{wal.stat().st_size} bytes" if wal.exists() else "absent")
 
 
 # ==============================================================
@@ -1928,6 +2176,7 @@ class Engine:
         self.browser.close()
         self.pager = None
         self.store.purge(npt_now().date())
+        self.safe(lambda: self.store.checkpoint("end of session"), "WAL checkpoint")
 
     @staticmethod
     def _sleep_until(deadline: datetime) -> None:
@@ -2076,6 +2325,7 @@ class Engine:
                 for s_ in PRE_SESSION_SLOTS:            # one scrape covers every slot that has already started
                     if at(today, s_) <= npt_now():
                         self.store.mark_presession_done(today, s_.strftime("%H:%M"))
+                self.safe(self.store.maybe_snapshot, "local cache snapshot")
             else:
                 log.error("pre-session %s scrape failed; the next slot / regular session will catch up", label)
 
@@ -2126,6 +2376,7 @@ class Engine:
                 self.run_cycle()
             except Exception:
                 log.exception("unexpected error in cycle; continuing")
+            self.safe(self.store.maybe_snapshot, "local cache snapshot")
             if self.no_trading_today():
                 self._set_day_status(DayStatus.NO_TRADING, f"no trades dated {today} after {NO_TRADE_DECISION.strftime('%H:%M')}")
                 log.info("floorsheet has no trades dated %s after %s NPT: not a trading day; nothing to do",
@@ -2145,8 +2396,32 @@ class Engine:
         log.info("session over; finalizing")
         self.finish()
 
-    def run(self, once: bool = False, single_day: bool = False) -> None:
+    def _started_too_early(self, max_wait_minutes: float | None) -> bool:
+        """--single-day (CI) guard: more than `max_wait_minutes` before the first pre-session slot -> do not idle.
+        A manual dispatch at night used to sleep until 10:30 and was killed by the job timeout (the log ends at
+        'waiting for the first pre-session scrape'). Negative / None disables the guard."""
+        if max_wait_minutes is None or max_wait_minutes < 0:
+            return False
+        now = npt_now()
+        first = at(now.date(), PRE_SESSION_SLOTS[0])
+        lead = (first - now).total_seconds() / 60
+        if lead <= max_wait_minutes:
+            return False
+        earliest = first - timedelta(minutes=max_wait_minutes)
+        msg = (f"started {now:%H:%M:%S} NPT ({to_utc(now):%H:%M:%S} UTC), {lead:.0f} min before the first pre-session "
+               f"scrape at {PRE_SESSION_SLOTS[0]:%H:%M} NPT (limit {max_wait_minutes:g} min). Exiting WITHOUT waiting so "
+               f"the job timeout is not consumed. The scheduled run starts at 10:00 NPT; start a manual run from "
+               f"{earliest:%H:%M} NPT, or pass --max-wait-minutes -1 to wait anyway.")
+        log.warning(msg)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::warning title=Floorsheet engine did not wait::{msg}", flush=True)
+        return True
+
+    def run(self, once: bool = False, single_day: bool = False,
+            max_wait_minutes: float | None = MAX_WAIT_BEFORE_FIRST_SLOT_MINUTES) -> None:
         """Session after session: sleeps through the nights; a day without trades ends itself early."""
+        if single_day and not once and not self.force and self._started_too_early(max_wait_minutes):
+            return
         while True:
             self.run_session(once)
             if once or single_day or self.force:
@@ -2167,6 +2442,56 @@ def setup_logging(level: str = "INFO") -> None:
     )
 
 
+def log_run_context() -> None:
+    """First log lines of every run: the clock in UTC and NPT, the process timezone (log timestamps are in LOCAL
+    time, i.e. NPT only when TZ=Asia/Kathmandu is set), and how GitHub started the run."""
+    now_u, now_n, now_local = utc_now(), npt_now(), datetime.now().astimezone()
+    log.info("startup clock: UTC %s | NPT %s | process local time %s (TZ=%r) - log timestamps are LOCAL time",
+             now_u.strftime("%Y-%m-%d %H:%M:%S"), now_n.strftime("%Y-%m-%d %H:%M:%S"),
+             now_local.strftime("%H:%M:%S%z"), os.environ.get("TZ"))
+    if now_local.utcoffset() != now_n.utcoffset():
+        log.warning("process timezone offset %s differs from NPT %s: log timestamps are NOT NPT "
+                    "(scheduling itself always uses NPT)", now_local.utcoffset(), now_n.utcoffset())
+    env = os.environ.get
+    event = env("GITHUB_EVENT_NAME")
+    if not event:
+        log.info("run context: not running under GitHub Actions")
+        return
+    started = env("RUN_STARTED_AT")
+    log.info("run context: event=%s run_id=%s attempt=%s actor=%s ref=%s cron=%s run_started_at=%s",
+             event, env("GITHUB_RUN_ID"), env("GITHUB_RUN_ATTEMPT"), env("GITHUB_ACTOR"), env("GITHUB_REF_NAME"),
+             env("RUN_SCHEDULE_CRON") or "-", started or "unknown")
+    if event == "schedule" and started:
+        try:
+            began = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(NPT)
+            delay = (began - at(began.date(), dtime(10, 0))).total_seconds() / 60
+            log.info("scheduled run began %s NPT = %+.0f min vs the 10:00 NPT cron", began.strftime("%H:%M:%S"), delay)
+        except ValueError:
+            log.warning("could not parse RUN_STARTED_AT=%r", started)
+    elif event != "schedule":
+        log.info("this is a %s run (not the 10:00 NPT cron): it can start at any time of day", event)
+
+
+_SHUTDOWN_REQUESTED = False
+
+
+def install_signal_handlers() -> None:
+    """GitHub cancels / times out a job with SIGINT, then SIGTERM a few seconds later, then SIGKILL. SIGTERM used to
+    kill the process with the WAL still open. Both signals now raise KeyboardInterrupt once, so main() can close the
+    store cleanly; a repeated signal during that cleanup is ignored."""
+    def handler(signum, _frame):
+        global _SHUTDOWN_REQUESTED
+        if _SHUTDOWN_REQUESTED:
+            return
+        _SHUTDOWN_REQUESTED = True
+        raise KeyboardInterrupt(f"signal {signum}")
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError):       # not the main thread / unsupported platform
+            pass
+
+
 def main() -> int:
     global TIMEFRAMES
     parser = argparse.ArgumentParser(description="NEPSE live floorsheet engine")
@@ -2177,6 +2502,11 @@ def main() -> int:
     parser.add_argument("--timeframes", default=",".join(t[0] for t in TIMEFRAMES),
                         help="candle timeframes to write, comma separated (15m, 1h, 1d)")
     parser.add_argument("--single-day", action="store_true", help="run today's session only, then exit")
+    parser.add_argument("--max-wait-minutes", type=float, default=MAX_WAIT_BEFORE_FIRST_SLOT_MINUTES,
+                        help="with --single-day: exit at once when started more than this many minutes before the "
+                             "10:30 NPT pre-session (default %(default)s; negative = wait however long it takes)")
+    parser.add_argument("--verify-snapshot", action="store_true",
+                        help="only run integrity_check on the CI cache snapshot (exit 0 = clean single file) and exit")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
     try:
@@ -2185,16 +2515,28 @@ def main() -> int:
         parser.error(str(e))
 
     setup_logging(args.log_level)
+    if args.verify_snapshot:
+        snap = default_snapshot_path(args.local_db)
+        ok, detail = verify_sqlite_file(snap, full=True)
+        stray = [f.name for f in sqlite_sidecars(snap) if f.exists()]
+        log.info("snapshot %s: integrity_check=%s sidecars=%s", snap, detail, stray or "none")
+        return 0 if ok and not stray else 1
+    log_run_context()
+    install_signal_handlers()
     store = LocalStore(args.local_db)
     sink = None if args.no_db else PgSink()
     engine = Engine(store, sink, force=args.force)
     try:
-        engine.run(once=args.once, single_day=args.single_day)
+        engine.run(once=args.once, single_day=args.single_day, max_wait_minutes=args.max_wait_minutes)
     except KeyboardInterrupt:
-        log.info("stopped by user")
-        engine.browser.close()
+        log.info("stopped by user / signal: closing the local store first, then the browser")
+        store.close()                       # data first; Chrome's quit() can hang
+        try:
+            engine.browser.close()
+        except Exception:
+            log.exception("closing the browser failed")
     finally:
-        store.close()
+        store.close()                       # idempotent
         if sink is not None:
             sink.close()
     return 0
