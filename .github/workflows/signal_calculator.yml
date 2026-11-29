@@ -2,136 +2,122 @@ name: NEPSE Signal Calculator Engine
 
 on:
   schedule:
-    # 04:15 UTC = 10:00 AM Nepal Time
-    - cron: "15 4 * * *"
+    # 04:20 UTC = 10:05 AM Nepal Time (UTC+5:45). GitHub cron is UTC-only. The engine itself wakes at 10:25 NPT,
+    # decides from market_candles whether today traded, and EXITS after the 15:08 wrap-up (it no longer runs
+    # until the job timeout). Starting ~20 min early leaves room for GitHub's usual scheduling delay.
+    - cron: "20 4 * * *"
 
-  workflow_dispatch:
+  workflow_dispatch:      # manual run: started before 09:40 NPT it exits at once; started later it catches up missed slots
 
-# Prevent duplicate engines from running simultaneously.
+# One engine at a time; a late / manual run queues instead of killing the live one.
 concurrency:
   group: nepse-signal-calculator-engine
   cancel-in-progress: false
 
 permissions:
   contents: read
-  actions: write
+  actions: write          # keep-alive step re-enables the schedule, and the run start time is read
 
 jobs:
   run-engine:
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 350
+    timeout-minutes: 330  # backstop only: 10:05 -> 15:35 NPT. A normal run ends ~15:09 NPT.
 
     env:
-      TZ: Asia/Kathmandu
+      TZ: Asia/Kathmandu            # log timestamps in NPT
       PYTHONUNBUFFERED: "1"
       PYTHONPATH: ${{ github.workspace }}
 
     steps:
-      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Setup Python
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
-      # 3. Install dependencies
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 4. Create environment file
       - name: Create environment file
         shell: bash
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
         run: |
           if [ -z "$ENV_FILE" ]; then
-            echo "ERROR: ENV_FILE secret is missing or empty."
+            echo "::error::ENV_FILE secret is missing or empty."
             exit 1
           fi
-
           printf '%s\n' "$ENV_FILE" > .env
           echo "Environment file created successfully."
 
-      # 5. Verify project structure
       - name: Verify project structure
         run: |
-          echo "Checking project files..."
-
-          test -f common/db.py || {
-            echo "ERROR: common/db.py not found"
-            exit 1
-          }
-
-          test -f signal_calculator/Signal_calculator.py || {
-            echo "ERROR: Signal_calculator.py not found"
-            exit 1
-          }
-
+          test -f common/db.py || { echo "::error::common/db.py not found"; exit 1; }
+          test -f signal_calculator/Signal_calculator.py || { echo "::error::Signal_calculator.py not found"; exit 1; }
           echo "Project structure verified."
 
-      # 6. Verify database configuration import
-      - name: Verify database import
-        run: |
-          python -c "
-          from common.db import SessionLocal, engine
-          print('SUCCESS: common.db imported')
-          print('Database host:', engine.url.host)
-          print('Database port:', engine.url.port)
-          print('Database name:', engine.url.database)
-          print('Username configured:', bool(engine.url.username))
-          print('Password configured:', bool(engine.url.password))
-          "
-
-      # 7. Test PostgreSQL connection
+      # Fail fast (and visibly) if the database cannot be reached, before the engine starts waiting.
       - name: Test PostgreSQL connection
         run: |
           python - <<'PY'
           from common.db import engine
-
           try:
               with engine.connect() as connection:
-                  result = connection.exec_driver_sql("SELECT 1")
-                  print("PostgreSQL result:", result.scalar())
-
+                  print("PostgreSQL result:", connection.exec_driver_sql("SELECT 1").scalar())
               print("SUCCESS: PostgreSQL connection established.")
-
           except Exception as exc:
-              print("ERROR: PostgreSQL connection failed.")
-              print("Error type:", type(exc).__name__)
-              print("Error:", str(exc))
+              print("::error::PostgreSQL connection failed:", type(exc).__name__)
               raise
-
           finally:
               engine.dispose()
           PY
 
-      # 8. Run Signal Calculator
-      - name: Run Signal Calculator
+      # How was this run started, and what time is it in UTC and NPT? (Engine logs the same at startup.)
+      - name: Log run context (event, UTC and NPT)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
         run: |
-          python signal_calculator/Signal_calculator.py --run
+          started="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" --jq .run_started_at 2>/dev/null || true)"
+          [ -n "$started" ] || started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "RUN_STARTED_AT=${started}" >> "$GITHUB_ENV"
+          echo "event: ${GITHUB_EVENT_NAME} (cron: ${RUN_SCHEDULE_CRON:--}) | now UTC $(date -u '+%H:%M:%S') | NPT $(TZ=Asia/Kathmandu date '+%H:%M:%S')"
 
-      # 9. Display completion
-      - name: Engine execution completed
-        if: success()
-        run: echo "Signal Calculator completed successfully."
+      # Stage ledger only (which stages already ran today). PostgreSQL is the source of truth, so a cache miss
+      # merely replays stages cheaply; it can never cause wrong or duplicate data.
+      - name: Restore session ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: signal_calculator/cache/signal_session_state.json
+          key: signal-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: signal-state-v1-
 
-  # Re-enable scheduled workflow if needed.
+      - name: Run Signal Calculator session
+        env:
+          RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
+          # SIGNAL_HOLIDAYS: "2026-12-25"      # optional explicit skip list; otherwise candles decide
+        run: python signal_calculator/Signal_calculator.py --run --single-day
+
+      - name: Save session ledger
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: signal_calculator/cache/signal_session_state.json
+          key: signal-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # GitHub disables scheduled workflows after 60 days without repo activity; this keeps it alive.
   keepalive:
     runs-on: ubuntu-latest
     needs: run-engine
     if: always()
-
     steps:
       - name: Re-enable scheduled workflow
-        run: |
-          gh api -X PUT \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/signal_calculator.yml/enable"
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/signal_calculator.yml/enable"
         env:
           GH_TOKEN: ${{ github.token }}
