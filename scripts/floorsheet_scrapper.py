@@ -41,7 +41,10 @@ Run (venv active, common/db.py available for Postgres):
 
 Behaviour
   - "As of" banner: the page shows its data time in `.table__asofdate span` ('As of Nov 30, 2026, 10:45:00 AM');
-    it is parsed by parse_asof_text and drives the stale-page checks.
+    it is parsed by parse_asof_text and drives the stale-page checks. It is awaited, never replaced by the clock.
+  - Page state: after every load, refresh and browser restart the page size is verified (restored to 500 if the
+    site reset it). A walk that cannot be completed fails as a whole and stores nothing, so no gap is left
+    behind the resume point.
   - Trading date: the trade date of a row is the first 8 digits of its contract number (YYYYMMDD), cross-checked
     against the page banner (see contract_trade_date / assign_trade_dates / classify_market_state).
   - Started early? It waits for the 10:45 open. With --single-day (CI) a start more than --max-wait-minutes
@@ -120,7 +123,10 @@ URL = "https://www.nepalstock.com/floor-sheet"
 HEADLESS = True                  # False = watch the browser
 PAGE_LOAD_TIMEOUT = 30
 MAX_RETRIES_PER_PAGE = 3
-ITEMS_PER_PAGE = "500"           # best effort; correctness does not depend on it
+ITEMS_PER_PAGE = "500"           # required: restored and verified after every load / refresh / restart
+PAGE_SIZE_ATTEMPTS = 3
+PAGE_SIZE_WAIT_SECONDS = 10      # per attempt: wait for the table to show the new page size
+ASOF_WAIT_SECONDS = 20           # wait for a valid "As of" date + time
 EMPTY_PAGE_WAIT_SECONDS = 8      # how long to wait for rows after loading the page
 MAX_PAGES_PER_CYCLE = 400        # safety stop
 DOM_POLL_SECONDS = 0.2           # poll / settle interval while waiting for the table
@@ -419,6 +425,7 @@ class ScrapeResult:
     direction: str = ""                # 'desc' (newest first) / 'asc' / 'single'
     note: str = ""                     # why there are no rows, when relevant
     page_dates: Counter = field(default_factory=Counter)   # contract-number dates seen on page 1
+    asof_changed: bool = False         # "As of" differs from the previous good cycle
 
 
 # ==============================================================
@@ -1061,15 +1068,59 @@ def get_first_transaction_no(driver):
 # The page's data time: <div class="table__asofdate"><span>As of Nov 30, 2026, 10:45:00 AM</span></div>.
 # (The old `.ticker__date` element now holds only the words "As of".)
 ASOF_SELECTOR = ".table__asofdate span"
+# Fallbacks stay tied to the table banner's class: a page-wide "As of" search could pick up another widget's time.
+ASOF_SELECTORS = (ASOF_SELECTOR, ".table__asofdate", "[class*='asofdate']")
+
+
+def _find_asof(driver) -> tuple[str, datetime | None]:
+    """(banner text, parsed time). The first selector with a valid date + time wins; otherwise the first
+    non-empty text (or '') and None. Never raises."""
+    seen = ""
+    for selector in ASOF_SELECTORS:
+        try:
+            for el in driver.find_elements(By.CSS_SELECTOR, selector):
+                raw = (el.text or el.get_attribute("textContent") or "").strip()
+                if not raw:
+                    continue
+                try:
+                    return raw, parse_asof_text(raw)
+                except ProviderError:
+                    seen = seen or raw
+        except Exception:
+            continue            # element went stale while Angular re-rendered: the caller polls again
+    return seen, None
 
 
 def _asof_text(driver) -> str:
     """Raw banner text, or '' when the element is missing (change detection only - never raises)."""
-    try:
-        el = driver.find_element(By.CSS_SELECTOR, ASOF_SELECTOR)
-        return (el.text or el.get_attribute("textContent") or "").strip()
-    except Exception:
-        return ""
+    return _find_asof(driver)[0]
+
+
+_DIAG_JS = r"""
+const q = s => document.querySelector(s);
+const sel = q('div.table__perpage select') || q('div.box__filter--field select');
+const area = q('.table__asofdate') || q('.table__perpage') || q('div.table-responsive') || document.body;
+const host = (area && area.parentElement) || area;
+const pg = q('.pagination, pagination-controls');
+return {readyState: document.readyState, pageSize: sel ? sel.value : null,
+        pagination: pg ? pg.textContent.replace(/\s+/g, ' ').trim().slice(0, 300) : null,
+        html: host ? host.outerHTML.slice(0, 2000) : null};
+"""
+
+
+def log_page_diagnostics(driver, tag: str, page_no: int | None = None) -> None:
+    """Everything needed to tell a loading problem from changed HTML or an unexpected page. Never raises."""
+    def get(fn):
+        try:
+            return fn()
+        except Exception as e:
+            return f"<unavailable: {e}>"
+    log.warning("diagnostics [%s]: url=%s title=%r pagination_page=%s rows=%s first_contract=%s", tag,
+                get(lambda: driver.current_url), get(lambda: driver.title), page_no,
+                get(lambda: _current_row_count(driver)), get(lambda: get_first_transaction_no(driver)))
+    log.warning("diagnostics [%s]: %s", tag, get(lambda: driver.execute_script(_DIAG_JS)))
+    get(lambda: dump_debug_artifacts(driver, tag))
+
 
 def find_next_button(driver):
     """Locate the 'Next' pagination link by its visible text, and make sure
@@ -1233,19 +1284,22 @@ def parse_asof_text(text):
     raise ProviderError(f"unrecognised 'As of' format: {text!r}")
 
 
-def get_asof_datetime(driver):
-    """The page's 'As of' time as an aware NPT datetime. Missing element, empty text or an unreadable timestamp
-    raise ProviderError (the cycle's retry / backoff handles it, like every other provider failure)."""
-    try:
-        el = driver.find_element(By.CSS_SELECTOR, ASOF_SELECTOR)
-        text = (el.text or el.get_attribute("textContent") or "").strip()
-    except Exception as e:
-        raise ProviderError(f"'As of' banner not found ({ASOF_SELECTOR}): {e}") from e
-    if not text:
-        raise ProviderError(f"'As of' banner is empty ({ASOF_SELECTOR})")
-    asof = parse_asof_text(text)
-    log.debug("'As of' banner %r -> %s", text, asof.isoformat())
-    return asof
+def get_asof_datetime(driver, timeout=ASOF_WAIT_SECONDS):
+    """The page's 'As of' time as an aware NPT datetime. Waits up to `timeout` for a valid date + time; if none
+    appears, logs diagnostics and raises ProviderError. The system clock is never used as a substitute."""
+    end = time.monotonic() + timeout
+    while True:
+        raw, asof = _find_asof(driver)
+        if asof is not None:
+            log.debug("'As of' banner %r -> %s", raw, asof.isoformat())
+            return asof
+        if time.monotonic() >= end:
+            break
+        time.sleep(DOM_POLL_SECONDS)
+    log_page_diagnostics(driver, "asof_missing")
+    if raw:
+        raise ProviderError(f"could not read date and time from 'As of' banner after {timeout}s: {raw!r}")
+    raise ProviderError(f"'As of' banner not found after {timeout}s (tried {', '.join(ASOF_SELECTORS)})")
 
 
 def extract_current_page(driver):
@@ -1305,22 +1359,43 @@ class SeleniumPager:
     def __init__(self, driver):
         self.driver = driver
         self.loaded = False          # page is open and usable for a warm refresh
-        self.page_size_set = False   # ITEMS_PER_PAGE already applied to this page load
+        self.page_no = 0             # pagination page now shown (0 = nothing loaded)
         self.dirty = False           # last cycle walked past page 1 -> next refresh must reload
         self.warm = False            # the last refresh() was a warm one
         self.warm_count = 0
 
     def load(self) -> None:
+        self.loaded = False                 # stays False unless the page is fully restored
+        self.page_no = 0
+        log.info("loading the floorsheet page")
         self.driver.get(URL)
+        self.restore_page()
+        self.loaded, self.dirty, self.warm, self.warm_count = True, False, False, 0
+
+    def restore_page(self) -> None:
+        """The single initialisation path after a full load (first start, reload, browser restart): URL, page
+        ready, table, valid "As of", page size. Sort order is checked on the rows by collect_new_rows."""
+        d = self.driver
         try:
-            WebDriverWait(self.driver, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, "table.table"))
+            WebDriverWait(d, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
+                lambda x: x.execute_script("return document.readyState") in ("interactive", "complete")
+                and x.find_elements(By.CSS_SELECTOR, "table.table")
             )
         except TimeoutException as e:
-            self.loaded = False
-            dump_debug_artifacts(self.driver, "table_not_loaded")
+            log_page_diagnostics(d, "table_not_loaded")
             raise ProviderError("floorsheet table did not load") from e
-        self.loaded, self.page_size_set, self.dirty, self.warm, self.warm_count = True, False, False, False, 0
+        self._check_url()
+        get_asof_datetime(d)                # wait for Angular to render the banner
+        self.page_no = 1
+        if self.has_rows():                 # an empty floorsheet has nothing to resize
+            self.set_page_size()
+        log.info("page loading completed")
+
+    def _check_url(self) -> None:
+        url = self.driver.current_url
+        if "floor-sheet" not in url:
+            log_page_diagnostics(self.driver, "unexpected_page")
+            raise ProviderError(f"unexpected page: {url}")
 
     def invalidate(self) -> None:
         """Force the next refresh() to be a full page load."""
@@ -1341,8 +1416,10 @@ class SeleniumPager:
     def _warm_refresh(self) -> bool:
         d = self.driver
         before = (get_first_transaction_no(d), _current_row_count(d), _asof_text(d))
+        self._check_url()
         if not _click_filter_submit_button(d):
             return False
+        log.info("page refreshed (Filter button)")
         end = time.time() + WARM_REFRESH_WAIT_SECONDS
         while time.time() < end:
             time.sleep(DOM_POLL_SECONDS)
@@ -1350,6 +1427,8 @@ class SeleniumPager:
                 break
         if not wait_for_stable_table(d, timeout=10):
             return False
+        self.page_no = 1
+        self.set_page_size()                # the refresh may have reset it to the site default
         # The banner is how we know the data really was refreshed.
         if is_market_open() and (npt_now() - get_asof_datetime(d)).total_seconds() > WARM_MAX_ASOF_AGE_SECONDS:
             return False
@@ -1365,34 +1444,63 @@ class SeleniumPager:
         except TimeoutException:
             return False
 
-    def set_page_size(self) -> None:
-        """Best effort: show ITEMS_PER_PAGE rows per page so a first full-day
-        scrape needs fewer pages. A single-page table needs no change. Done
-        once per page load."""
-        if self.page_size_set:
-            return
-        d = self.driver
+    def _selected_page_size(self, dropdown=None) -> str | None:
+        dropdown = dropdown or _locate_items_per_page_dropdown(self.driver, timeout=10)
+        return Select(dropdown).first_selected_option.get_attribute("value")
+
+    def _page_size_ok(self) -> bool:
+        """Dropdown shows ITEMS_PER_PAGE and the table agrees: a page that has a Next page must be full."""
         try:
-            if find_next_button(d) is None:
-                return
-            before = _current_row_count(d)
-            dropdown = _locate_items_per_page_dropdown(d, timeout=10)
-            Select(dropdown).select_by_value(ITEMS_PER_PAGE)
-            d.execute_script(
-                "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));"
-                "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));",
-                dropdown,
-            )
-            _click_filter_submit_button(d)
+            if self._selected_page_size() != ITEMS_PER_PAGE:
+                return False
+            count = _current_row_count(self.driver)
+            if count <= 0 or count > int(ITEMS_PER_PAGE):
+                return False
+            return count == int(ITEMS_PER_PAGE) or find_next_button(self.driver) is None
+        except StaleElementReferenceException:
+            return False
+
+    def _wait_page_size_ok(self, timeout=PAGE_SIZE_WAIT_SECONDS) -> bool:
+        try:
+            WebDriverWait(self.driver, timeout, poll_frequency=DOM_POLL_SECONDS).until(
+                lambda _: self._page_size_ok())
+        except TimeoutException:
+            return False
+        # settle, then check again: the table may still be re-rendering
+        return wait_for_stable_table(self.driver, timeout=10) and self._page_size_ok()
+
+    def set_page_size(self) -> None:
+        """Make sure page 1 really shows ITEMS_PER_PAGE rows per page, restoring it if the site reset it. Cheap
+        when already correct. Raises ProviderError if it cannot be verified: never scrape with another size."""
+        d = self.driver
+        last_error = None
+        for attempt in range(1, PAGE_SIZE_ATTEMPTS + 1):
             try:
-                WebDriverWait(d, 6, poll_frequency=DOM_POLL_SECONDS).until(lambda x: _current_row_count(x) != before)
-            except TimeoutException:
-                pass
-            wait_for_stable_table(d, timeout=10)
-            self.page_size_set = True
-        except Exception as e:
-            self.page_size_set = True       # do not pay the dropdown timeouts every cycle
-            log.warning("could not set page size (%s); continuing with the site default", e)
+                dropdown = _locate_items_per_page_dropdown(d, timeout=10)
+                current = self._selected_page_size(dropdown)
+                if current == ITEMS_PER_PAGE and self._wait_page_size_ok(timeout=3):
+                    log.debug("page size already %s", ITEMS_PER_PAGE)
+                    return
+                log.info("current page size: %s, rows shown: %d", current, _current_row_count(d))
+                log.info("restoring page size to %s (attempt %d/%d)", ITEMS_PER_PAGE, attempt, PAGE_SIZE_ATTEMPTS)
+                Select(dropdown).select_by_value(ITEMS_PER_PAGE)
+                d.execute_script(
+                    "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));"
+                    "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));",
+                    dropdown,
+                )
+                _click_filter_submit_button(d)
+                if self._wait_page_size_ok():
+                    log.info("page size successfully verified: %s (%d rows shown)", ITEMS_PER_PAGE,
+                             _current_row_count(d))
+                    return
+            except Exception as e:
+                last_error = e
+                log.warning("setting the page size failed (%d/%d): %s", attempt, PAGE_SIZE_ATTEMPTS, e)
+                time.sleep(1)
+        log_page_diagnostics(d, "page_size_failed", self.page_no)
+        raise ProviderError(f"could not verify page size {ITEMS_PER_PAGE}"
+                            + (f": {last_error}" if last_error else ""))
 
     def read_page(self) -> list[dict]:
         for attempt in range(1, MAX_RETRIES_PER_PAGE + 1):
@@ -1400,6 +1508,12 @@ class SeleniumPager:
                 wait_for_stable_table(self.driver, timeout=PAGE_LOAD_TIMEOUT)
                 rows = extract_current_page(self.driver)
                 if rows:
+                    if not self._wait_page_size_ok():
+                        log_page_diagnostics(self.driver, "page_size_changed", self.page_no)
+                        raise ProviderError(f"page size is no longer {ITEMS_PER_PAGE} on page {self.page_no}")
+                    # extract again: the check may have waited for the table to finish rendering
+                    rows = extract_current_page(self.driver)
+                    log.info("pagination page %d: %d record(s)", self.page_no, len(rows))
                     return rows
                 time.sleep(1)
             except StaleElementReferenceException:
@@ -1428,18 +1542,20 @@ class SeleniumPager:
                 log.warning("Next click failed (%d/%d): %s", attempt, MAX_RETRIES_PER_PAGE, e)
                 time.sleep(1)
         if not clicked:
-            return False
+            raise ProviderError(f"could not click Next on page {self.page_no}: pagination incomplete")
         self.dirty = True                   # no longer on page 1: the next cycle reloads
         for attempt in range(1, MAX_RETRIES_PER_PAGE + 1):
             try:
                 WebDriverWait(d, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
                     lambda x: get_first_transaction_no(x) != old_first
                 )
-                break
+                self.page_no += 1
+                return True
             except TimeoutException:
                 log.warning("page did not change after Next (check %d/%d)", attempt, MAX_RETRIES_PER_PAGE)
                 time.sleep(2)
-        return True
+        log_page_diagnostics(d, "next_page_stuck", self.page_no)
+        raise ProviderError(f"page {self.page_no} did not change after Next: pagination incomplete")
 
 
 def _ord(contract_no: str) -> int | None:
@@ -1484,14 +1600,20 @@ def collect_new_rows(
     target_date = expected_date or result.asof.date()
     prior_seen = seen_for(target_date)
     pager.set_page_size()
+    result.asof = pager.asof()              # read again: restoring the page size reloads the table
 
     cycle_seen: set[str] = set()
     page = 0
     while page < MAX_PAGES_PER_CYCLE:
         page_rows = pager.read_page()
         if not page_rows:
+            if page:
+                # Storing only the newer pages would make the next cycle stop at them and skip the rest.
+                raise ProviderError(f"page {page + 1} returned no rows: pagination incomplete")
             break
         page += 1
+        if page > 1 and detect_direction(page_rows) not in (result.direction, "single"):
+            raise ProviderError(f"sort order changed on page {page}: pagination incomplete")
 
         if page == 1:
             if pager.warm and prior_seen and not any(r["contract_no"] in prior_seen for r in page_rows):
@@ -1558,7 +1680,7 @@ def collect_new_rows(
         if result.direction != "asc" and hit_prior:
             break                       # reached rows we already have
         if added == 0 and not hit_prior:
-            break                       # page gave nothing new: do not loop
+            raise ProviderError(f"page {page} only repeated earlier rows: pagination incomplete")
         if not pager.next_page():
             break
 
@@ -1826,6 +1948,8 @@ class Engine:
         self.trade_date: date | None = None                         # trade date of the last good scrape
         self.last_result: ScrapeResult | None = None                # last good scrape (for state classification)
         self.last_state: MarketState | None = None
+        self.last_asof: datetime | None = None                      # survives browser restarts
+        self._resume_pending = False
         self.day_status: DayStatus = DayStatus.UNKNOWN              # market-day detection state of today
         self._probe_failures = 0                                    # consecutive failed market-day checks
         self._seen: dict[date, set[str]] = {}                       # contract numbers already stored, per day
@@ -1850,10 +1974,11 @@ class Engine:
         d = self.trade_date or next(iter(reversed(self.store.dates_with_trades())), None)
         return self.store.last_contract(d) if d else None
 
-    def restart_browser(self) -> None:
+    def restart_browser(self, reason: str = "unspecified") -> None:
         last = self._resume_point()
-        log.info("restarting the browser; resuming after %s",
+        log.info("restarting the browser (reason: %s); resuming after %s", reason,
                  f"stored contract {last[0]} (SN {last[1]})" if last else "nothing stored yet")
+        self._resume_pending = True
         self.browser.restart()
         self.pager = None               # the pager is bound to the old driver
 
@@ -1876,7 +2001,7 @@ class Engine:
                 if attempt == 1 and self.pager is not None:
                     self.pager.invalidate()         # attempt 2: full page reload in the same Chrome
                 else:
-                    self.restart_browser()          # from attempt 2's failure on: fresh Chrome
+                    self.restart_browser(f"scrape attempt {attempt} failed: {e}")   # fresh Chrome
                 time.sleep(wait)
         log.error("scrape failed %d times; skipping this cycle", len(CYCLE_BACKOFF_SECONDS))
         return None
@@ -1893,6 +2018,12 @@ class Engine:
         if res is None:
             self.last_state = None
             return None
+
+        previous = self.last_asof
+        res.asof_changed = previous is not None and res.asof != previous
+        log.info("previous As-of: %s | current As-of: %s%s", previous or "none", res.asof,
+                 " | As-of timestamp changed" if res.asof_changed else "")
+        self.last_asof = res.asof
 
         invalid: Counter = Counter()
         rows = clean_rows(res.rows, invalid)
@@ -1913,6 +2044,11 @@ class Engine:
         if inserted:
             self.last_new_rows_at = time.monotonic()
         self.store.set_last_ok(res.loaded_at)
+        last = self._resume_point()
+        if last:
+            log.info("%slast stored contract %s (SN %s)",
+                     "resume position restored; " if self._resume_pending else "", last[0], last[1])
+        self._resume_pending = False
         self.last_state = classify_market_state(res.loaded_at, res.page_dates, banner_date, inserted,
                                                 len(self.seen_for(trade_date)))
 
@@ -1968,7 +2104,7 @@ class Engine:
         # Still nothing: restart the browser and resume from the stored records.
         log.warning("no new trades after %s + %ss", "/".join(f"{w}s" for w in IDLE_WAITS_SECONDS),
                     IDLE_FINAL_WAIT_SECONDS)
-        self.restart_browser()
+        self.restart_browser("no new trades after the idle re-checks")
         if not (self.market_over() or self.no_trading_today()):
             self.scrape_and_sync()
         return True
@@ -2178,7 +2314,7 @@ class Engine:
                 if self._probe_failures == 1:
                     self.pager.invalidate()
                 else:
-                    self.restart_browser()
+                    self.restart_browser(f"market-day check failed: {e}")
             return Probe.FAILED
         self._probe_failures = 0
         return classify_probe(today, rows)
