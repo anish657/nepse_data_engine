@@ -1,9 +1,10 @@
 """
 NEPSE Live Floorsheet Engine
 ============================
-Runs 10:30 -> 15:05 NPT. No weekday / holiday calendar: a day is a trading day only when the floorsheet
-shows contract numbers dated today (YYYYMMDD prefix). Pre-session 10:30 + 10:45, regular 11:00-15:00,
-finalization 15:00-15:05. Every minute it scrapes ONLY the new floorsheet
+Runs 10:45 -> 15:05 NPT. No weekday / holiday calendar: a day is a trading day only when the floorsheet
+shows contract numbers dated today (YYYYMMDD prefix). Collection starts at the 10:45 open, runs until the
+15:00 close, then finalizes until 15:05. There is no pre-session: nothing is scraped, stored or turned into a
+candle before 10:45. Every minute it scrapes ONLY the new floorsheet
 rows (SN | Contract No. | Symbol | Buyer | Seller | Qty | Rate | Amount), keeps them in a local
 SQLite file, and pushes two PostgreSQL tables (create them with market_tables.sql first):
 
@@ -13,12 +14,22 @@ SQLite file, and pushes two PostgreSQL tables (create them with market_tables.sq
                      last_trade_at = when the newest trade was scraped. A stock that has not
                      traded today keeps its previous values; on its first trade of a new day the
                      row moves to that date and previous_close = the old latest_price.
-  * market_candles   OHLCV bars for 15m, 1h and 1d (the 1d bar = the whole 11:00-15:00 session).
+  * market_candles   OHLCV bars for 15m, 1h and 1d (the 1d bar = the whole 10:45-15:00 session).
                      Each bar is written once when its window closes; 1d is written after the
                      15:03 cutoff. 15m / 1h windows that were NOT watched live (late start, outage)
                      are skipped - never written with guessed times. The 1d bar always uses the
                      whole day's trades. A flat candle (volume 0) is written only for windows that
                      were watched live and had no trade. 1m / 5m are not produced.
+                     candle_start is stored in UTC; every session calculation uses Asia/Kathmandu.
+
+Candle grid (NPT) - anchored at the 10:45 open
+  - 15m: 10:45-11:00, 11:00-11:15, ... 14:45-15:00 (17 windows).
+  - 1h : the FIRST hourly candle is 10:45-12:00 (75 minutes: the five 15m windows 10:45-12:00 combined);
+         after it the normal hours 12:00-13:00, 13:00-14:00, 14:00-15:00. No overlap, no duplicate.
+  - 1d : 10:45-15:00.
+  The 15m candles that make up the first hourly candle are kept: every timeframe is built from the same
+  stored trades, so the 1h open/high/low/close/volume equals the combination of its 15m candles.
+  Days before NEW_SCHEDULE_FROM were built on the old 11:00 grid and are never rebuilt on the new one.
 
 Run (venv active, common/db.py available for Postgres):
 
@@ -28,45 +39,34 @@ Run (venv active, common/db.py available for Postgres):
     python floorsheet_engine.py --timeframes 15m,1h  # only these candle timeframes
     python floorsheet_engine.py --once --force --no-db   # one test cycle, any time
 
-Pre-session + trading date (added)
-  - Pre-session trades are REAL trades. One scrape runs at 10:30:03 and one at 10:45:03 NPT; every
-    contract found is stored (PK trade_date + contract_no => never twice). The 10:45 scrape also picks up
-    anything the 10:30 scrape missed. A late start runs ONE catch-up scrape for the slots already past
-    (slots finished earlier are remembered in the SQLite meta table and not repeated).
-  - The trade date of a row is the first 8 digits of its contract number (YYYYMMDD), cross-checked against
-    the page banner (see contract_trade_date / assign_trade_dates / classify_market_state).
-  - Trades first seen before 11:00, in the first scrape at the 11:00 open (they happened since the 10:45 scrape),
-    or with a contract number lower than a known pre-session trade (found late) are all pre-session.
-  - Pre-session trades from the 10:30 and 10:45 scrapes get separate 15m buckets (10:30 and 10:45).
-    They are also included in the first 1h candle (11:00-12:00) and in the daily candle.
-    The regular 1h grid stays anchored at 11:00. Late-discovered pre-session rows without a reliable
-    15m slot remain in PRE for 15m, but are included in the first 1h and daily candle.
-
 Behaviour
-  - Started early? It waits for the 10:30 pre-session scrape, then 11:00 NPT. Never stops scraping between 11:00 and 15:05.
-    With --single-day (CI) a start more than --max-wait-minutes (default 45) before 10:30 NPT exits at once instead of
-    idling: a manual dispatch at night must not burn the job timeout. The scheduled 10:00 NPT run is unaffected.
+  - "As of" banner: the page shows its data time in `.table__asofdate span` ('As of Nov 30, 2026, 10:45:00 AM');
+    it is parsed by parse_asof_text and drives the stale-page checks.
+  - Trading date: the trade date of a row is the first 8 digits of its contract number (YYYYMMDD), cross-checked
+    against the page banner (see contract_trade_date / assign_trade_dates / classify_market_state).
+  - Started early? It waits for the 10:45 open. With --single-day (CI) a start more than --max-wait-minutes
+    (default 45) before 10:45 NPT exits at once instead of idling: a manual dispatch at night must not burn the
+    job timeout. The scheduled 10:00 NPT run is unaffected.
   - Local store durability: WAL is checkpointed (TRUNCATE) at the end of the session and on every clean shutdown
     (SIGINT / SIGTERM included); a verified single-file snapshot (<db dir>/cache/<db stem>.snapshot.db) is written
     every SNAPSHOT_INTERVAL_SECONDS and at shutdown - that snapshot, never the live db/-wal/-shm, is what CI caches.
-  - Market-day detection (no weekday / holiday calendar): READ-ONLY probes of the floorsheet look for a contract
-    number dated today (NPT). 10:30-10:35: a probe every 2 min (they go on every 2 min until 11:00 once today's
-    contracts were seen = provisional trading day). At 11:00 a fresh confirmation check always runs: today's contract
-    found -> regular engine; none found -> no trading data today, scraping stops and the next detection is tomorrow
-    10:30. A failed check (browser / network / website error) is never read as "no trading": it is retried, and when
-    it stays unverifiable the regular engine runs and its own 11:05 rule (no_trading_today) decides.
+  - Market-day detection (no weekday / holiday calendar): at the 10:45 open (or at once on a later start) a
+    READ-ONLY check of the floorsheet looks for a contract number dated today (NPT). Found -> regular engine.
+    Not found after a late start -> no trading data today, scraping stops and the next check is tomorrow 10:45.
+    Not found at the open itself, or a failed check (browser / network / website error) -> never read as "no
+    trading": the regular engine runs and its own 10:50 rule (no_trading_today) decides.
   - New rows only: each contract is stored once (PRIMARY KEY on trade_date + contract_no; the
     floorsheet SN is stored too). The scraper walks pages only until it reaches stored rows.
   - Data finished (no new rows)? Re-check after 3s, 5s, 8s, then 1 minute. Still nothing ->
     the browser is restarted and scraping resumes from the stored contracts / SN.
   - Any failure: 3 attempts with 2s / 4s / 8s backoff (browser restarted), then the cycle is
-    skipped and the loop goes on.
+    skipped and the loop goes on. A failed cycle never touches market_snapshot / market_candles.
   - Postgres down? Data stays in SQLite flagged unsynced and is pushed on a later cycle.
   - Started after 15:05 on a trading day? One catch-up scrape reads the full floorsheet, then the
     1d candle and snapshot are written. Started late in the session? Same, from the first scrape.
   - After 15:05 NPT a completeness check re-reads the whole floorsheet, logs a WARNING for every
     trade the local store was missing (and stores it), then the last windows are finalized and
-    (unless --single-day) the engine sleeps until the next day's pre-session.
+    (unless --single-day) the engine sleeps until the next day's 10:45 open.
   - Browser restarts log the contract no. / SN the scrape resumes after.
   - Cycles run at hh:mm:03 every minute, so a scrape (and the candle write) happens ~3s after every
     15m / 1h boundary; that first scrape's new trades are stamped into the window that just closed.
@@ -77,7 +77,6 @@ Needs: selenium, beautifulsoup4, sqlalchemy, tzdata, common/db.py, psycopg2 (bul
 import argparse
 import logging
 import os
-import math
 import re
 import shutil
 import signal
@@ -155,8 +154,8 @@ SQLITE_CHUNK = 400
 SNAPSHOT_INTERVAL_SECONDS = 900      # verified cache snapshot at most this often (CI cache source)
 CHECKPOINT_ATTEMPTS = 3              # wal_checkpoint(TRUNCATE) retries when another connection holds the WAL
 
-# CI safety: --single-day refuses to idle longer than this before the first pre-session slot (10:30 NPT).
-# 45 min => the earliest accepted start is 09:45 NPT; the scheduled run starts 10:00 NPT.
+# CI safety: --single-day refuses to idle longer than this before the 10:45 NPT open.
+# 45 min => the earliest accepted start is 10:00 NPT, which is when the scheduled run starts.
 MAX_WAIT_BEFORE_FIRST_SLOT_MINUTES = 45
 
 # Postgres
@@ -170,21 +169,20 @@ BULK_PAGE_SIZE = 1000              # rows per INSERT statement
 
 NPT = ZoneInfo("Asia/Kathmandu")  # UTC+05:45
 
-MARKET_OPEN = dtime(11, 0)           # regular session; the 15m / 1h / 1d candle grid is anchored here
+MARKET_OPEN = dtime(10, 45)          # session start; the 15m / 1h / 1d candle grid is anchored here
 MARKET_CLOSE = dtime(15, 0)
-PRE_SESSION_SLOTS = (dtime(10, 30), dtime(10, 45))   # pre-session scrape times (real trades)
-PRE_SESSION_RETRY_WAITS_SECONDS = (5, 10, 20)        # page still on the previous day right after a slot -> re-check
-PRE_BUCKET = "PRE"                   # fallback 15m label when pre-session slot cannot be determined
+FIRST_HOUR_END = dtime(12, 0)        # the first 1h candle is MARKET_OPEN-FIRST_HOUR_END (75 min); hourly after that
+SESSION_MINUTES = 255                # 10:45 -> 15:00; also the length of the 1d window
+# First trading date whose candles use the 10:45 grid. Earlier days were built on the old 11:00 grid (with a
+# pre-session) and are never rebuilt: close_windows skips them, so no flat / empty candle is written for them.
+NEW_SCHEDULE_FROM = date(2026, 11, 30)
 # No weekday / holiday calendar: the contract numbers on the floorsheet say whether today trades. If the page
 # still lists only earlier days at this time and nothing of today is stored, there is no session today.
-NO_TRADE_DECISION = dtime(11, 5)
-# Market-day detection: read-only probes (nothing is stored) that look for a contract dated today.
-EARLY_DETECTION_END = dtime(10, 35)    # probes start at PRE_SESSION_SLOTS[0] (10:30); the early window ends here
-DETECTION_INTERVAL_SECONDS = 120       # probe every 2 min; after 10:35 only while today is provisional, until 11:00
-CONFIRM_RETRY_WAITS_SECONDS = PRE_SESSION_RETRY_WAITS_SECONDS   # 11:00 check found nothing / failed -> re-check (5s / 10s / 20s)
+NO_TRADE_DECISION = dtime(10, 50)
+CONFIRM_RETRY_WAITS_SECONDS = (5, 10, 20)   # open check found nothing / failed -> re-check (5s / 10s / 20s)
 
 # (name, minutes, trades column). 'bucket1d' is not a real column: the 1d window is the whole trade_date.
-ALL_TIMEFRAMES = (("15m", 15, "bucket15"), ("1h", 60, "bucket60"), ("1d", 240, "bucket1d"))
+ALL_TIMEFRAMES = (("15m", 15, "bucket15"), ("1h", 60, "bucket60"), ("1d", SESSION_MINUTES, "bucket1d"))
 TIMEFRAMES = ALL_TIMEFRAMES      # setting; --timeframes narrows it
 
 
@@ -217,7 +215,7 @@ def at(day: date, t: dtime) -> datetime:
 
 
 def is_market_open(now: datetime | None = None) -> bool:
-    """Clock window only (11:00-15:00 NPT). Whether today trades at all is decided by the contract numbers."""
+    """Clock window only (10:45-15:00 NPT). Whether today trades at all is decided by the contract numbers."""
     now = (now or npt_now()).astimezone(NPT)
     return MARKET_OPEN <= now.time() < MARKET_CLOSE
 
@@ -250,10 +248,8 @@ def contract_date_counts(rows: list[dict]) -> Counter:
 
 class Phase(str, Enum):
     """Where `now` sits in the daily NPT timetable."""
-    WAIT_PRE_SESSION = "wait_pre_session"       # before 10:30
-    PRE_SESSION_1 = "pre_session_1"             # 10:30 - 10:45
-    PRE_SESSION_2 = "pre_session_2"             # 10:45 - 11:00
-    REGULAR = "regular"                         # 11:00 - 15:00
+    WAIT_OPEN = "wait_open"                     # before 10:45
+    REGULAR = "regular"                         # 10:45 - 15:00
     FINALIZATION = "finalization"               # 15:00 - 15:05
     DONE = "done"                               # 15:05 onwards
 
@@ -261,12 +257,8 @@ class Phase(str, Enum):
 def schedule_phase(now: datetime) -> Phase:
     now = now.astimezone(NPT)
     t = now.time()
-    if t < PRE_SESSION_SLOTS[0]:
-        return Phase.WAIT_PRE_SESSION
-    if t < PRE_SESSION_SLOTS[1]:
-        return Phase.PRE_SESSION_1
     if t < MARKET_OPEN:
-        return Phase.PRE_SESSION_2
+        return Phase.WAIT_OPEN
     if t < MARKET_CLOSE:
         return Phase.REGULAR
     if t < dtime(CLOSE_AT_HOUR, CLOSE_AT_MINUTE):
@@ -276,8 +268,7 @@ def schedule_phase(now: datetime) -> Phase:
 
 class MarketState(str, Enum):
     NOT_STARTED = "not_started"                 # before the first trade of today / page not updated yet
-    PRE_SESSION = "pre_session_trades"          # new trades arrived before 11:00
-    REGULAR_SESSION = "regular_trades"          # new trades arrived 11:00 - 15:05
+    REGULAR_SESSION = "regular_trades"          # new trades arrived 10:45 - 15:05
     NO_NEW_TRADES = "no_new_trades"             # market open, today's data present, nothing new this cycle
     PREVIOUS_DAY_DATA = "previous_day_data"     # the page still lists an earlier trading day
     CLOSED = "closed"                           # after 15:05 with today's data
@@ -296,15 +287,15 @@ def classify_market_state(now: datetime, page_dates: Counter, banner_date: date 
     if not page_dates and stored_today == 0:
         # Empty / unreadable page and nothing stored: either the market has not produced a trade yet, or the
         # banner shows an old day. Only the clock can say which.
-        if banner_date is not None and banner_date < today and t >= PRE_SESSION_SLOTS[0]:
+        if banner_date is not None and banner_date < today and t >= MARKET_OPEN:
             return MarketState.PREVIOUS_DAY_DATA
         return MarketState.NOT_STARTED if t < close else MarketState.CLOSED
     if t >= close:
         return MarketState.CLOSED
-    if new_rows > 0:
-        return MarketState.PRE_SESSION if t < MARKET_OPEN else MarketState.REGULAR_SESSION
-    if t < PRE_SESSION_SLOTS[0]:
+    if t < MARKET_OPEN:
         return MarketState.NOT_STARTED
+    if new_rows > 0:
+        return MarketState.REGULAR_SESSION
     return MarketState.NO_NEW_TRADES
 
 
@@ -318,9 +309,8 @@ class Probe(str, Enum):
 class DayStatus(str, Enum):
     """Market-day state of the current NPT date (reset every session)."""
     UNKNOWN = "unknown"                         # nothing decided yet
-    PROVISIONAL = "provisional_trading_day"     # early probe saw today's contracts; the 11:00 check still decides
-    CONFIRMED = "confirmed_trading_day"         # the 11:00 check (or today's stored trades) confirmed it
-    NO_TRADING = "no_trading_data_day"          # confirmed: no contract dated today at 11:00
+    CONFIRMED = "confirmed_trading_day"         # the open check (or today's stored trades) confirmed it
+    NO_TRADING = "no_trading_data_day"          # confirmed: no contract dated today
 
 
 def classify_probe(today: date, rows: list[dict]) -> Probe:
@@ -330,77 +320,58 @@ def classify_probe(today: date, rows: list[dict]) -> Probe:
     return Probe.TODAY_FOUND if today in contract_date_counts(rows or []) else Probe.NO_TODAY
 
 
-def trade_bucket(seen_at: datetime, trade_date: date, minutes: int) -> str:
-    """Bucket trades by scrape-time estimate.
-
-    Pre-session 10:30 and 10:45 scrapes get their own 15m buckets. For 1h,
-    pre-session trades are assigned to the first regular hourly bucket (11:00),
-    so that the 11:00-12:00 candle includes them. Rows first discovered at/after
-    11:00 but identified as pre-session have no reliable 15m slot and use PRE.
-    Daily aggregation always includes all trade-date rows.
-    """
-    seen_at = seen_at.astimezone(NPT)
-    if seen_at.date() == trade_date and seen_at < at(trade_date, MARKET_OPEN):
-        if minutes == 60:
-            return at(trade_date, MARKET_OPEN).isoformat()
-        if minutes == 15 and seen_at.time() >= PRE_SESSION_SLOTS[0]:
-            slot_index = int((seen_at - at(trade_date, PRE_SESSION_SLOTS[0])).total_seconds() // (15 * 60))
-            slot_index = max(0, min(slot_index, len(PRE_SESSION_SLOTS) - 1))
-            return at(trade_date, PRE_SESSION_SLOTS[slot_index]).isoformat()
-        return PRE_BUCKET
-    return bucket_start(seen_at, minutes).isoformat()
-
-
 def bucket_start(dt: datetime, minutes: int) -> datetime:
-    """Start of the 15m / 60m window containing dt. Times outside the session
-    are clamped into the first / last window of that day."""
+    """Start of the window containing dt, on the 10:45 grid (NPT).
+
+    15 -> 10:45, 11:00, ... 14:45.  60 -> the first hourly window is 10:45-12:00, then 12:00, 13:00, 14:00.
+    Any other length (the 1d window) -> the session open. Times outside the session are clamped into the first /
+    last window of that day (only reachable with --force or a post-close catch-up; the live engine does not
+    scrape before 10:45)."""
     dt = dt.astimezone(NPT)
     open_dt = at(dt.date(), MARKET_OPEN)
     close_dt = at(dt.date(), MARKET_CLOSE)
     t = min(max(dt, open_dt), close_dt - timedelta(seconds=1))
-    index = int((t - open_dt).total_seconds() // (minutes * 60))
-    return open_dt + timedelta(minutes=index * minutes)
+    if minutes == 60:
+        first_end = at(dt.date(), FIRST_HOUR_END)
+        if t < first_end:
+            return open_dt                  # initial 10:45-12:00 candle
+        return first_end + timedelta(hours=int((t - first_end).total_seconds() // 3600))
+    if minutes == 15:
+        return open_dt + timedelta(minutes=int((t - open_dt).total_seconds() // 900) * 15)
+    return open_dt
 
 
 def window_schedule(day: date, minutes: int) -> list[tuple[datetime, datetime]]:
-    open_dt = at(day, MARKET_OPEN)
-    count = 240 // minutes  # regular 4-hour session
-    regular = [
-        (open_dt + timedelta(minutes=i * minutes), open_dt + timedelta(minutes=(i + 1) * minutes))
-        for i in range(count)
-    ]
-    # Only 15m candles get the two pre-session windows. Hourly candle grid remains
-    # 11:00-12:00, 12:00-13:00, ... and daily is the whole trade date.
+    """(start, end) of every window of a trading day, NPT. 15m: 17 windows from 10:45. 1h: 10:45-12:00, then three
+    whole hours. 1d: the whole session."""
+    open_dt, close_dt = at(day, MARKET_OPEN), at(day, MARKET_CLOSE)
     if minutes == 15:
-        pre = [
-            (at(day, slot), at(day, slot) + timedelta(minutes=15))
-            for slot in PRE_SESSION_SLOTS
-        ]
-        return pre + regular
-    return regular
+        return [(open_dt + timedelta(minutes=15 * i), open_dt + timedelta(minutes=15 * (i + 1)))
+                for i in range(SESSION_MINUTES // 15)]
+    if minutes == 60:
+        first_end = at(day, FIRST_HOUR_END)
+        hours = int((close_dt - first_end).total_seconds() // 3600)
+        return [(open_dt, first_end)] + [(first_end + timedelta(hours=i), first_end + timedelta(hours=i + 1))
+                                         for i in range(hours)]
+    if minutes == SESSION_MINUTES:
+        return [(open_dt, close_dt)]
+    raise ValueError(f"no window grid for {minutes} minutes")
 
 
 def next_session_start(now: datetime) -> datetime:
-    """First pre-session slot of tomorrow. Every calendar day is a candidate: a day without trades is found out
+    """The open of tomorrow. Every calendar day is a candidate: a day without trades is found out
     from the contract numbers inside run_session and costs one short wake-up."""
-    return at(now.date() + timedelta(days=1), PRE_SESSION_SLOTS[0])
+    return at(now.date() + timedelta(days=1), MARKET_OPEN)
 
 
 def boundary_stamp(loaded_at: datetime, last_ok: datetime | None) -> datetime:
     """Time stamped on the NEW trades of a scrape. A floorsheet has no trade time, so a trade is stamped
     with the scrape time - except for the first scrape right after a 15m boundary: its new trades
     happened (almost all) in the minute BEFORE the boundary, so they are stamped 1s before it and land
-    in the window that just closed."""
+    in the window that just closed. (The 10:45 open itself is no boundary: nothing precedes it.)"""
     open_dt = at(loaded_at.date(), MARKET_OPEN)
     k = int((loaded_at - open_dt).total_seconds() // 900)
-    if k == 0:
-        # First scrape at the 11:00 open: whatever is new since the last pre-session scrape (10:45) happened
-        # BEFORE 11:00 -> stamp 1s before the open so it gets the PRE bucket, not the 11:00 candle.
-        on_time = (loaded_at - open_dt).total_seconds() <= BOUNDARY_SLACK_SECONDS
-        if on_time and (last_ok is None or last_ok < open_dt):
-            return open_dt - timedelta(seconds=1)
-        return loaded_at
-    if k < 1 or k > 16:
+    if k < 1 or k > SESSION_MINUTES // 15:
         return loaded_at
     boundary = open_dt + timedelta(minutes=15 * k)
     if (loaded_at - boundary).total_seconds() > BOUNDARY_SLACK_SECONDS:
@@ -779,20 +750,15 @@ class LocalStore:
         return total
 
     def insert_trades(self, trade_date: date, seen_at: datetime, rows: list[TradeRow]) -> int:
-        b15 = trade_bucket(seen_at, trade_date, 15)      # 'PRE' for pre-session trades
-        b60 = trade_bucket(seen_at, trade_date, 60)
-        # Contract numbers are sequential in time. A trade discovered late (missed scrape, verify_day) whose
-        # number is LOWER than a stored pre-session trade happened before it -> it is pre-session too.
-        pre_max = self.con.execute("SELECT MAX(ord) FROM trades WHERE trade_date = ? AND bucket15 = ?",
-                                   (trade_date.isoformat(), PRE_BUCKET)).fetchone()[0]
+        b15 = bucket_start(seen_at, 15).isoformat()
+        b60 = bucket_start(seen_at, 60).isoformat()
         before = self.con.total_changes
         self.con.executemany(
             "INSERT OR IGNORE INTO trades (trade_date, contract_no, ord, sn, symbol, buyer, seller, qty, "
             "rate_c, amount_c, seen_at, bucket15, bucket60) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (trade_date.isoformat(), r.contract_no, r.ord, r.sn, r.symbol, r.buyer, r.seller, r.qty,
-                 r.rate_c, r.amount_c, seen_at.isoformat(),
-                 *((PRE_BUCKET, at(trade_date, MARKET_OPEN).isoformat()) if pre_max is not None and r.ord < pre_max else (b15, b60)))
+                 r.rate_c, r.amount_c, seen_at.isoformat(), b15, b60)
                 for r in rows
             ],
         )
@@ -833,9 +799,7 @@ class LocalStore:
         )
         return [r[0] for r in cur]
 
-    # Ordering of a day's trades: pre-session trades come first, then regular ones, each by contract number.
-    # => open = first pre-session trade when there is one; latest price = last regular trade.
-    _RANK = f"CASE WHEN bucket15 = '{PRE_BUCKET}' THEN 0 ELSE 1 END"
+    # Ordering of a day's trades: by contract number (sequential in time) => open = first trade, close = last trade.
 
     def daily_aggregates(self, trade_date: date, symbols: list[str]) -> dict[str, dict]:
         """Whole-day figures per symbol: open (first trade), ltp (last trade),
@@ -847,8 +811,8 @@ class LocalStore:
             cur = self.con.execute(
                 f"""WITH t AS (
                         SELECT symbol, rate_c, qty, amount_c, seen_at,
-                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} ASC,  ord ASC)  AS a,
-                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} DESC, ord DESC) AS d
+                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord ASC)  AS a,
+                               ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord DESC) AS d
                         FROM trades WHERE trade_date = ? AND symbol IN ({marks}))
                     SELECT symbol,
                            MAX(CASE WHEN a = 1 THEN rate_c END),
@@ -883,8 +847,8 @@ class LocalStore:
         cur = self.con.execute(
             f"""WITH t AS (
                     SELECT symbol, rate_c, qty, amount_c,
-                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} ASC,  ord ASC)  AS a,
-                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY {self._RANK} DESC, ord DESC) AS d
+                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord ASC)  AS a,
+                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord DESC) AS d
                     FROM trades WHERE {where})
                 SELECT symbol,
                        MAX(CASE WHEN a = 1 THEN rate_c END), MAX(rate_c), MIN(rate_c),
@@ -927,14 +891,6 @@ class LocalStore:
         self.con.execute("INSERT OR REPLACE INTO meta VALUES ('last_ok_at', ?)", (when.isoformat(),))
         self.con.commit()
 
-    def presession_done(self, day: date, slot: str) -> bool:
-        """Has the pre-session scrape for this slot ('10:30' / '10:45') of this day already been done?"""
-        return self.con.execute("SELECT 1 FROM meta WHERE key = ?", (f"presession:{day.isoformat()}:{slot}",)).fetchone() is not None
-
-    def mark_presession_done(self, day: date, slot: str) -> None:
-        self.con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"presession:{day.isoformat()}:{slot}", npt_now().isoformat()))
-        self.con.commit()
-
     def purge(self, today: date) -> None:
         """Drop old cache rows atomically; rebuild cache if corruption is detected."""
         cutoff = (today - timedelta(days=RETENTION_DAYS)).isoformat()
@@ -943,7 +899,7 @@ class LocalStore:
                 self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
                 self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
                 self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%'")     # legacy keys, no longer written
         except sqlite3.DatabaseError as exc:
             if "malformed" not in str(exc).lower() and "corrupt" not in str(exc).lower():
                 raise
@@ -964,7 +920,7 @@ class LocalStore:
                 self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
                 self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
                 self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%' AND substr(key, 12, 10) < ?", (cutoff,))
+                self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%'")     # legacy keys, no longer written
 
     def close(self) -> None:
         """Clean shutdown (idempotent): checkpoint + truncate the WAL, write a verified snapshot, close the
@@ -1102,9 +1058,16 @@ def get_first_transaction_no(driver):
     return driver.execute_script(_FIRST_JS)
 
 
+# The page's data time: <div class="table__asofdate"><span>As of Nov 30, 2026, 10:45:00 AM</span></div>.
+# (The old `.ticker__date` element now holds only the words "As of".)
+ASOF_SELECTOR = ".table__asofdate span"
+
+
 def _asof_text(driver) -> str:
+    """Raw banner text, or '' when the element is missing (change detection only - never raises)."""
     try:
-        return driver.find_element(By.CSS_SELECTOR, ".ticker__date").text.strip()
+        el = driver.find_element(By.CSS_SELECTOR, ASOF_SELECTOR)
+        return (el.text or el.get_attribute("textContent") or "").strip()
     except Exception:
         return ""
 
@@ -1271,11 +1234,18 @@ def parse_asof_text(text):
 
 
 def get_asof_datetime(driver):
+    """The page's 'As of' time as an aware NPT datetime. Missing element, empty text or an unreadable timestamp
+    raise ProviderError (the cycle's retry / backoff handles it, like every other provider failure)."""
     try:
-        text = driver.find_element(By.CSS_SELECTOR, ".ticker__date").text.strip()
+        el = driver.find_element(By.CSS_SELECTOR, ASOF_SELECTOR)
+        text = (el.text or el.get_attribute("textContent") or "").strip()
     except Exception as e:
-        raise ProviderError(f"'As of' banner not found: {e}") from e
-    return parse_asof_text(text)
+        raise ProviderError(f"'As of' banner not found ({ASOF_SELECTOR}): {e}") from e
+    if not text:
+        raise ProviderError(f"'As of' banner is empty ({ASOF_SELECTOR})")
+    asof = parse_asof_text(text)
+    log.debug("'As of' banner %r -> %s", text, asof.isoformat())
+    return asof
 
 
 def extract_current_page(driver):
@@ -1499,7 +1469,7 @@ def collect_new_rows(
 
     Trading-date evidence: the first 8 digits of every contract number are the real transaction date. A
     banner that disagrees with expected_date is therefore NOT enough to reject the page (the banner can lag
-    right at the pre-session): page 1 is read and its contract dates decide. If none of them is
+    right at the open): page 1 is read and its contract dates decide. If none of them is
     expected_date the page is a previous trading day and nothing is returned."""
     pager.refresh()
     result = ScrapeResult(loaded_at=npt_now())
@@ -1831,8 +1801,8 @@ def mark_gap_partials(store: LocalStore, last_ok: datetime | None, now: datetime
     fresh_day = not (last_ok and last_ok.astimezone(NPT).date() == day)
     ref = open_dt if fresh_day else last_ok
     ref = max(ref.astimezone(NPT), open_dt)
-    # First scrape of the day AFTER the open: it also holds the pre-session trades, whose time is unknown,
-    # so the windows from the open up to now (the current one included) are never trusted, whatever the gap.
+    # First scrape of the day AFTER the open (late start): it holds every trade since the open, whose time is
+    # unknown, so the windows from the open up to now (the current one included) are never trusted.
     unseen_start = fresh_day and (now - open_dt).total_seconds() > BOUNDARY_SLACK_SECONDS
     if not unseen_start and (now - ref).total_seconds() <= GAP_SECONDS:
         return
@@ -1854,11 +1824,10 @@ class Engine:
         self.pager: SeleniumPager | None = None
         self.last_new_rows_at = time.monotonic()
         self.trade_date: date | None = None                         # trade date of the last good scrape
-        self.last_result: ScrapeResult | None = None                # last good scrape (for state / pre-session retry)
+        self.last_result: ScrapeResult | None = None                # last good scrape (for state classification)
         self.last_state: MarketState | None = None
         self.day_status: DayStatus = DayStatus.UNKNOWN              # market-day detection state of today
-        self._probe_failures = 0                                    # consecutive failed detection probes
-        self._last_probe_slot: datetime | None = None               # early-probe slot that ran last (never repeated)
+        self._probe_failures = 0                                    # consecutive failed market-day checks
         self._seen: dict[date, set[str]] = {}                       # contract numbers already stored, per day
         self._prev_seed: dict[date, dict[str, Decimal]] = {}        # previous closes for brand-new symbols
 
@@ -1939,7 +1908,7 @@ class Engine:
         mark_gap_partials(self.store, last_ok, res.loaded_at)
         stamp = boundary_stamp(res.loaded_at, last_ok)
         for d, day_rows in sorted(by_date.items()):
-            inserted += self.store.insert_trades(d, stamp, day_rows)      # pre-session rows get the PRE bucket
+            inserted += self.store.insert_trades(d, stamp, day_rows)
             self.seen_for(d).update(r.contract_no for r in day_rows)
         if inserted:
             self.last_new_rows_at = time.monotonic()
@@ -1952,8 +1921,8 @@ class Engine:
             log.warning("page 'As of' time is %.0fs old", age)
 
         log.info(
-            "cycle %s | scraped=%d new=%d invalid=%s pages=%d order=%s state=%s date=%s%s",
-            res.loaded_at.strftime("%H:%M:%S"), len(res.rows), inserted,
+            "cycle %s | asof=%s scraped=%d new=%d invalid=%s pages=%d order=%s state=%s date=%s%s",
+            res.loaded_at.strftime("%H:%M:%S"), res.asof.strftime("%Y-%m-%d %H:%M:%S"), len(res.rows), inserted,
             dict(invalid) or 0, res.pages, res.direction or "-", self.last_state.value, trade_date,
             f" | {res.note}" if res.note else "",
         )
@@ -2054,6 +2023,8 @@ class Engine:
         if self.sink is None:
             return
         for d in self.store.dates_with_trades():
+            if d < NEW_SCHEDULE_FROM:
+                continue            # built on the old 11:00 grid when it was live; never rebuilt on the new grid
             final_cutoff = at(d, dtime(FINAL_WINDOWS_CLOSE_HOUR, FINAL_WINDOWS_CLOSE_MINUTE))
             for name, minutes, column in TIMEFRAMES:
                 for start, end in window_schedule(d, minutes):
@@ -2212,57 +2183,17 @@ class Engine:
         self._probe_failures = 0
         return classify_probe(today, rows)
 
-    def provisional_check(self, today: date) -> None:
-        """Early probe (10:30 -> ...). A hit makes today a provisional trading day; a miss or a failure decides
-        nothing (the 11:00 confirmation is the only place that can declare a no-trading day)."""
-        res = self.probe_market_day(today)
-        if res == Probe.TODAY_FOUND:
-            self._set_day_status(DayStatus.PROVISIONAL, f"contract dated {today} on the floorsheet")
-        elif res == Probe.NO_TODAY:
-            log.info("early check: no contract dated %s yet; not a holiday verdict, waiting for the %s confirmation",
-                     today, MARKET_OPEN.strftime("%H:%M"))
-
-    def _next_probe_time(self, today: date) -> datetime | None:
-        """Next early-probe time (10:30:03, 10:32:03, ...) at or after now; None when no probe is due before 11:00.
-        Up to EARLY_DETECTION_END every day; after it only while today is provisional."""
-        start = at(today, PRE_SESSION_SLOTS[0]) + timedelta(seconds=SCRAPE_SECOND)
-        elapsed = (npt_now() - start).total_seconds()
-        k = 0 if elapsed <= 0 else math.ceil(elapsed / DETECTION_INTERVAL_SECONDS)
-        t = start + timedelta(seconds=k * DETECTION_INTERVAL_SECONDS)
-        while self._last_probe_slot is not None and t <= self._last_probe_slot:
-            t += timedelta(seconds=DETECTION_INTERVAL_SECONDS)      # a slot is probed once
-        if t >= at(today, MARKET_OPEN):
-            return None
-        if t > at(today, EARLY_DETECTION_END) and self.day_status != DayStatus.PROVISIONAL:
-            return None
-        return t
-
-    def _wait_with_detection(self, today: date, deadline: datetime) -> None:
-        """_sleep_until(deadline) that runs the early probes that fall due on the way (never when --force)."""
-        while True:
-            nxt = None if self.force else self._next_probe_time(today)
-            if nxt is None or nxt >= deadline:
-                self._sleep_until(deadline)
-                return
-            self._sleep_until(nxt)
-            self._last_probe_slot = nxt
-            self.provisional_check(today)
-
-    def _provisional_from_last_scrape(self, today: date) -> None:
-        """A pre-session scrape that read today's contracts is the same evidence as an early probe."""
-        res = self.last_result
-        if (self.day_status == DayStatus.UNKNOWN and res is not None and res.loaded_at is not None
-                and res.loaded_at.astimezone(NPT).date() == today and today in res.page_dates):
-            self._set_day_status(DayStatus.PROVISIONAL, f"pre-session scrape read contracts dated {today}")
-
     def confirm_market_day(self, today: date) -> bool:
-        """Final market-day check at the 11:00 open (or at once on a later start). ALWAYS runs a fresh check, whatever
-        the provisional state. True = run the regular engine, False = confirmed no trading data today (stop).
+        """Market-day check at the 10:45 open (or at once on a later start). True = run the regular engine,
+        False = confirmed no trading data today (stop).
           - contract dated today found                      -> CONFIRMED
           - nothing found / failed on every try, but today's contracts are already in the local store -> CONFIRMED
-          - last check read the page and found no contract dated today -> NO_TRADING (False)
+          - last check read the page and found no contract dated today:
+              * before NO_TRADE_DECISION (10:50): too early to say - the first trades of the day can take a little
+                while to appear on the floorsheet -> True, the regular engine runs and its own rule decides;
+              * later (a late start) -> NO_TRADING (False)
           - last check FAILED -> unverifiable: NOT declared a no-trading day; True, the regular engine runs and the
-            11:05 rule (no_trading_today) decides from its own scrapes."""
+            10:50 rule (no_trading_today) decides from its own scrapes."""
         res = Probe.FAILED
         for wait in (0, *CONFIRM_RETRY_WAITS_SECONDS):
             if wait:
@@ -2279,61 +2210,17 @@ class Engine:
             log.error("market-day confirmation could not be verified (website / network failure); NOT declaring a "
                       "no-trading day - the regular engine continues and decides at %s", NO_TRADE_DECISION.strftime("%H:%M"))
             return True
+        if npt_now() < at(today, NO_TRADE_DECISION):
+            log.info("no contract dated %s yet, %s is too early for a verdict - the regular engine continues and "
+                     "decides at %s", today, npt_now().strftime("%H:%M:%S"), NO_TRADE_DECISION.strftime("%H:%M"))
+            return True
         self._set_day_status(DayStatus.NO_TRADING, f"no contract dated {today} on the floorsheet at confirmation")
         return False
 
-    def pre_session_cycle(self) -> bool:
-        """One pre-session scrape. Returns False when the scrape itself failed (slot not marked done).
-        Right after a slot the page can still show the previous day: re-check a few times (5s / 10s / 20s)
-        before accepting 'nothing yet' - the next slot / the regular loop picks the trades up anyway."""
-        for wait in (0, *PRE_SESSION_RETRY_WAITS_SECONDS):
-            if wait:
-                time.sleep(wait)
-            if npt_now() >= at(npt_now().date(), MARKET_OPEN):
-                return True
-            inserted = self.scrape_and_sync()
-            if inserted is None:
-                return False
-            if inserted or self.last_state not in (MarketState.PREVIOUS_DAY_DATA, MarketState.NOT_STARTED):
-                return True
-            log.info("pre-session: page shows no trades of today yet (%s); re-checking", self.last_state.value)
-        return True
-
-    def pre_session_phase(self, today: date) -> None:
-        """10:30 and 10:45 NPT: scrape the pre-session trades. Started late? ONE catch-up scrape covers every
-        slot that already passed (the floorsheet is cumulative); slots finished earlier are not repeated."""
-        open_dt = at(today, MARKET_OPEN)
-        first_dt = at(today, PRE_SESSION_SLOTS[0])
-        if npt_now() < first_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS):
-            log.info("waiting for the first pre-session scrape at %s NPT", PRE_SESSION_SLOTS[0].strftime("%H:%M"))
-            self._sleep_until(first_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
-        for slot in PRE_SESSION_SLOTS:
-            label, slot_dt = slot.strftime("%H:%M"), at(today, slot)
-            if npt_now() >= open_dt:
-                return                                  # regular session: its first cycle is the catch-up scrape
-            if self.store.presession_done(today, label):
-                log.info("pre-session %s already scraped; not repeating it", label)
-                continue
-            if npt_now() < slot_dt:
-                self.browser.get()                      # have Chrome ready
-                self._wait_with_detection(today, slot_dt + timedelta(seconds=SCRAPE_SECOND))
-                log.info("pre-session %s scrape", label)
-            else:
-                log.info("pre-session %s is already past: one catch-up scrape", label)
-            if self.pre_session_cycle():
-                self._provisional_from_last_scrape(today)
-                for s_ in PRE_SESSION_SLOTS:            # one scrape covers every slot that has already started
-                    if at(today, s_) <= npt_now():
-                        self.store.mark_presession_done(today, s_.strftime("%H:%M"))
-                self.safe(self.store.maybe_snapshot, "local cache snapshot")
-            else:
-                log.error("pre-session %s scrape failed; the next slot / regular session will catch up", label)
-
     def run_session(self, once: bool = False) -> None:
-        """One trading session: pre-session 10:30 + 10:45, regular 11:00-15:00, final scrapes until 15:05."""
+        """One trading session: regular 10:45-15:00, final scrapes until 15:05. Nothing is scraped before the open."""
         today = npt_now().date()
         self.day_status = DayStatus.UNKNOWN             # market-day detection starts fresh every session
-        self._last_probe_slot = None
         self.store.purge(today)
         self.settle_old_days()
 
@@ -2350,16 +2237,14 @@ class Engine:
                 self.finish(verify=False)
                 return
             open_dt = at(today, MARKET_OPEN)
-            if npt_now() < open_dt and not once:
-                self.pre_session_phase(today)
             if npt_now() < open_dt:
-                log.info("waiting for the market to open at %s NPT", MARKET_OPEN)
-                self._wait_with_detection(today, open_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
+                log.info("waiting for the market to open at %s NPT", MARKET_OPEN.strftime("%H:%M"))
+                self._sleep_until(open_dt - timedelta(seconds=START_BROWSER_BEFORE_OPEN_SECONDS))
                 self.browser.get()              # have Chrome ready
-                self._wait_with_detection(today, open_dt)
-            if not self.confirm_market_day(today):      # 11:00 (or late start): contract dates must confirm today
+                self._sleep_until(open_dt)
+            if not self.confirm_market_day(today):      # contract dates must confirm today
                 log.info("no contract dated %s on the floorsheet at confirmation: no trading data today; scraping "
-                         "stopped for %s, next detection tomorrow %s NPT", today, today, PRE_SESSION_SLOTS[0].strftime("%H:%M"))
+                         "stopped for %s, next detection tomorrow %s NPT", today, today, MARKET_OPEN.strftime("%H:%M"))
                 self.finish(verify=False)
                 return
 
@@ -2397,19 +2282,19 @@ class Engine:
         self.finish()
 
     def _started_too_early(self, max_wait_minutes: float | None) -> bool:
-        """--single-day (CI) guard: more than `max_wait_minutes` before the first pre-session slot -> do not idle.
-        A manual dispatch at night used to sleep until 10:30 and was killed by the job timeout (the log ends at
-        'waiting for the first pre-session scrape'). Negative / None disables the guard."""
+        """--single-day (CI) guard: more than `max_wait_minutes` before the open -> do not idle.
+        A manual dispatch at night used to sleep until the open and was killed by the job timeout (the log ends at
+        'waiting for the market to open'). Negative / None disables the guard."""
         if max_wait_minutes is None or max_wait_minutes < 0:
             return False
         now = npt_now()
-        first = at(now.date(), PRE_SESSION_SLOTS[0])
+        first = at(now.date(), MARKET_OPEN)
         lead = (first - now).total_seconds() / 60
         if lead <= max_wait_minutes:
             return False
         earliest = first - timedelta(minutes=max_wait_minutes)
-        msg = (f"started {now:%H:%M:%S} NPT ({to_utc(now):%H:%M:%S} UTC), {lead:.0f} min before the first pre-session "
-               f"scrape at {PRE_SESSION_SLOTS[0]:%H:%M} NPT (limit {max_wait_minutes:g} min). Exiting WITHOUT waiting so "
+        msg = (f"started {now:%H:%M:%S} NPT ({to_utc(now):%H:%M:%S} UTC), {lead:.0f} min before the "
+               f"open at {MARKET_OPEN:%H:%M} NPT (limit {max_wait_minutes:g} min). Exiting WITHOUT waiting so "
                f"the job timeout is not consumed. The scheduled run starts at 10:00 NPT; start a manual run from "
                f"{earliest:%H:%M} NPT, or pass --max-wait-minutes -1 to wait anyway.")
         log.warning(msg)
@@ -2504,7 +2389,7 @@ def main() -> int:
     parser.add_argument("--single-day", action="store_true", help="run today's session only, then exit")
     parser.add_argument("--max-wait-minutes", type=float, default=MAX_WAIT_BEFORE_FIRST_SLOT_MINUTES,
                         help="with --single-day: exit at once when started more than this many minutes before the "
-                             "10:30 NPT pre-session (default %(default)s; negative = wait however long it takes)")
+                             "10:45 NPT open (default %(default)s; negative = wait however long it takes)")
     parser.add_argument("--verify-snapshot", action="store_true",
                         help="only run integrity_check on the CI cache snapshot (exit 0 = clean single file) and exit")
     parser.add_argument("--log-level", default="INFO")
