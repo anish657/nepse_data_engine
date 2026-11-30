@@ -1576,20 +1576,25 @@ def collect_new_rows(
     expected_date: date | None,
     previous_day_check: Callable[[date, list[dict]], bool] | None = None,
 ) -> ScrapeResult:
-    """Load the floorsheet and return ONLY rows not stored yet.
+    """Collect unseen contracts while tolerating a live, shifting NEPSE grid.
 
-    Newest-first pages: walking stops at the first page that contains an
-    already-stored contract, so a normal minute reads one page. Oldest-first
-    pages cannot be cut short and are scanned fully.
-    expected_date=None accepts whatever date the page banner shows (--force).
+    The NEPSE page is a live offset-paginated table. New contracts can arrive
+    while page 1/page 2 are being read, so a later page can temporarily have a
+    different internal ordering. Treating that as a hard error caused repeated
+    full-browser restarts and zero ingestion. We now:
+      * use the first page to establish the normal direction;
+      * on any later direction change, switch to a conservative full scan;
+      * de-duplicate by contract number and never stop early in mixed-order mode;
+      * verify the provider's As-of timestamp did not change during pagination;
+      * fail the whole cycle if pagination is demonstrably incomplete.
 
-    Trading-date evidence: the first 8 digits of every contract number are the real transaction date. A
-    banner that disagrees with expected_date is therefore NOT enough to reject the page (the banner can lag
-    right at the open): page 1 is read and its contract dates decide. If none of them is
-    expected_date the page is a previous trading day and nothing is returned."""
+    A failed/unstable cycle returns no rows to the caller, so it cannot advance
+    the database resume point or create candles from a partial page walk.
+    """
     pager.refresh()
     result = ScrapeResult(loaded_at=npt_now())
     result.asof = pager.asof()
+    initial_asof = result.asof
     banner_stale = expected_date is not None and result.asof.date() != expected_date
 
     if not pager.has_rows():
@@ -1600,27 +1605,30 @@ def collect_new_rows(
     target_date = expected_date or result.asof.date()
     prior_seen = seen_for(target_date)
     pager.set_page_size()
-    result.asof = pager.asof()              # read again: restoring the page size reloads the table
+    result.asof = pager.asof()  # resizing can refresh/re-render the table
+    initial_asof = result.asof
 
     cycle_seen: set[str] = set()
     page = 0
+    stable_desc = False
+    mixed_order = False
+    previous_page_direction = ""
+
     while page < MAX_PAGES_PER_CYCLE:
         page_rows = pager.read_page()
         if not page_rows:
             if page:
-                # Storing only the newer pages would make the next cycle stop at them and skip the rest.
                 raise ProviderError(f"page {page + 1} returned no rows: pagination incomplete")
             break
         page += 1
-        if page > 1 and detect_direction(page_rows) not in (result.direction, "single"):
-            raise ProviderError(f"sort order changed on page {page}: pagination incomplete")
+        page_direction = detect_direction(page_rows)
 
         if page == 1:
             if pager.warm and prior_seen and not any(r["contract_no"] in prior_seen for r in page_rows):
-                # A warm refresh normally still shows the newest rows we already have.
                 log.info("warm refresh did not show the newest rows; reloading the page")
                 pager.load()
                 result.asof = pager.asof()
+                initial_asof = result.asof
                 if not pager.has_rows():
                     result.note = "no rows on the page yet"
                     return result
@@ -1628,13 +1636,14 @@ def collect_new_rows(
                 page_rows = pager.read_page()
                 if not page_rows:
                     break
-            result.direction = detect_direction(page_rows)
+                page_direction = detect_direction(page_rows)
+
+            result.direction = page_direction
             if result.direction == "asc":
-                # Oldest-first is usually a transient state of the page: one reload normally brings back
-                # newest-first, which reads 1 page instead of all of them.
                 log.warning("floorsheet lists oldest first; reloading the page once")
                 pager.load()
                 result.asof = pager.asof()
+                initial_asof = result.asof
                 if not pager.has_rows():
                     result.note = "no rows on the page yet"
                     return result
@@ -1642,10 +1651,17 @@ def collect_new_rows(
                 page_rows = pager.read_page()
                 if not page_rows:
                     break
-                result.direction = detect_direction(page_rows)
+                page_direction = detect_direction(page_rows)
+                result.direction = page_direction
+
+            stable_desc = result.direction == "desc"
+            previous_page_direction = page_direction
             if result.direction == "asc":
-                log.warning("floorsheet still lists oldest first; every page must be scanned (slower)")
-            # ---- trading-date evidence from the contract numbers ------------------------------------
+                log.warning("floorsheet still lists oldest first; every page must be scanned")
+            elif result.direction == "single":
+                stable_desc = False
+
+            # Contract numbers, not the banner, decide whether today's session exists.
             result.page_dates = contract_date_counts(page_rows)
             banner_date = result.asof.date()
             if expected_date is not None:
@@ -1656,15 +1672,30 @@ def collect_new_rows(
                     result.pages = page
                     return result
                 if result.page_dates and banner_date != expected_date:
-                    log.warning("page banner shows %s but contract numbers are dated %s: trusting the contract "
-                                "numbers", banner_date, expected_date)
+                    log.warning("page banner shows %s but contract numbers are dated %s: trusting contract numbers",
+                                banner_date, ", ".join(str(d) for d in sorted(result.page_dates)))
             elif result.page_dates and banner_date not in result.page_dates:
                 log.warning("page banner shows %s but contract numbers are dated %s",
                             banner_date, ", ".join(str(d) for d in sorted(result.page_dates)))
+
             if not prior_seen and previous_day_check and previous_day_check(target_date, page_rows):
                 result.note = "page still shows the previous trading day"
                 result.pages = page
                 return result
+
+        else:
+            if page_direction not in (previous_page_direction, "single"):
+                mixed_order = True
+                stable_desc = False
+                result.direction = "mixed"
+                log.warning(
+                    "page %d ordering differs from page %d (%s -> %s); switching to full de-duplicated scan",
+                    page, page - 1, previous_page_direction, page_direction,
+                )
+            elif page_direction == "single" and previous_page_direction == "single":
+                mixed_order = True
+                stable_desc = False
+            previous_page_direction = page_direction
 
         hit_prior = False
         added = 0
@@ -1677,14 +1708,35 @@ def collect_new_rows(
                 result.rows.append(row)
                 added += 1
 
-        if result.direction != "asc" and hit_prior:
-            break                       # reached rows we already have
+        # Early-stop is safe only when every page so far has retained the same
+        # newest-first order. In mixed/oldest-first mode scan to the final page.
+        if stable_desc and not mixed_order and hit_prior:
+            break
         if added == 0 and not hit_prior:
-            raise ProviderError(f"page {page} only repeated earlier rows: pagination incomplete")
+            if mixed_order:
+                # Offset pagination can overlap after live inserts. Keep walking
+                # (the contract-number set prevents duplicate writes); the hard
+                # page cap and next-page transition check prevent an infinite loop.
+                log.warning("page %d contains only contracts already collected in this scan; continuing", page)
+            else:
+                raise ProviderError(f"page {page} only repeated earlier rows: pagination incomplete")
         if not pager.next_page():
             break
 
+    else:
+        raise ProviderError(f"pagination exceeded safety limit ({MAX_PAGES_PER_CYCLE} pages)")
+
+    # The site can mutate its live result set while we are walking offset pages.
+    # If its own As-of marker changed, discard this attempt and retry from page 1.
+    final_asof = pager.asof()
+    if final_asof != initial_asof:
+        raise ProviderError(
+            f"floorsheet changed during pagination (As-of {initial_asof} -> {final_asof}); retrying snapshot"
+        )
+
     result.pages = page
+    if mixed_order:
+        result.note = (result.note + "; " if result.note else "") + "mixed page ordering; full scan de-duplicated"
     return result
 
 
