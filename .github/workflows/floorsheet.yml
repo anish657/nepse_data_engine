@@ -2,11 +2,14 @@ name: NEPSE Floorsheet Engine
 
 on:
   schedule:
-    # 04:15 UTC = 10:00 NPT (UTC+5:45), every day. The engine itself waits for the 10:30 pre-session,
-    # decides from the contract numbers whether today trades, and exits at ~15:05 NPT (09:20 UTC).
+    # 04:15 UTC = 10:00 NPT (UTC+5:45), every day. The engine itself waits (nothing opened) until 10:50:30, fetches the
+    # pre-open data at 10:52, starts continuous trading at 11:00, decides from the contract numbers whether today
+    # trades, finalizes after 15:00 and exits at ~15:05 NPT (09:20 UTC). The 10:00 start leaves ~50 min of slack for
+    # GitHub's usual schedule delay: a run that starts after 10:52 still works, but then it cannot capture the
+    # pre-open data and the day's first trades stay UNCLASSIFIED (daily candle written as 'estimated').
     - cron: "15 4 * * *"
-  workflow_dispatch:        # manual "Run workflow" button. Started more than 45 min before 10:30 NPT (i.e. before
-                            # 09:45 NPT) the engine exits at once instead of idling until the job timeout.
+  workflow_dispatch:        # manual "Run workflow" button. Started more than 60 min before 10:52 NPT (i.e. before
+                            # 09:52 NPT) the engine exits at once instead of idling (see --max-wait-minutes below).
 
 # Never run two engines at once; a late/duplicate run waits instead of killing the live one.
 concurrency:
@@ -59,6 +62,7 @@ jobs:
       # ONLY the verified single-file snapshot written by the engine is cached - never the live db / -wal / -shm
       # (those are copied at different instants and mismatch -> "btreeInitPage() returns error code 11").
       # New key prefix (snap-v2): the old floorsheet-db-* caches may hold inconsistent files and are never restored.
+      # An older snapshot without the session_type column is migrated automatically when it is opened.
       - name: Restore local SQLite snapshot
         uses: actions/cache/restore@v4
         with:
@@ -66,12 +70,17 @@ jobs:
           key: floorsheet-snap-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: floorsheet-snap-v2-
 
+      # github mode: today's cycle only (pre-open fetch -> continuous 11:00-15:00 -> finalize -> release resources
+      # -> exit). The runner never has to live overnight.
       - name: Run floorsheet engine
         env:
           TZ: Asia/Kathmandu
           PYTHONUNBUFFERED: "1"
           RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
-        run: python scripts/floorsheet_scrapper.py --single-day
+          # First trading date on the 11:00 candle grid. Days before it are never rebuilt. Set it to today's date
+          # (YYYY-MM-DD) if you deploy before today's session ends and want today's candles on the new grid.
+          FLOORSHEET_NEW_SCHEDULE_FROM: "2026-12-02"
+        run: python scripts/floorsheet_scrapper.py --mode github --max-wait-minutes 60
 
       # Gate for the cache: integrity_check on the snapshot file and no -wal/-shm/-journal next to it.
       - name: Verify snapshot before caching
