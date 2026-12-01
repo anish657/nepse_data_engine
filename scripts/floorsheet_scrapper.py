@@ -62,7 +62,18 @@ Session classification (the floorsheet has NO trade time and NO session field - 
   Limitation: a start after 11:00 without a pre-open snapshot, or a pre-open publication later than 11:00, leaves the
   affected trades UNCLASSIFIED (never guessed), so the continuous 1d candle is a lower bound on such days.
 
-Candle recovery (missing / partial windows)
+Candle scheduling policy (fixed boundaries, never the start time)
+  - Windows are fixed clock windows of the continuous session (NPT): 15m 11:00, 11:15 ... 14:45; 1h 11:00 ... 14:00.
+  - A candle is generated ONLY for a window observed from its first to its last second. A late start / restart skips
+    the window in progress and every earlier one (state 'skipped', no candle, no flat candle, no estimate); the first
+    complete candle is the next window (first_observable_window / unobserved_windows). Scraping, the daily snapshot
+    and the 1d candle are not affected: the engine keeps scraping every minute while it waits for that boundary.
+  - Gaps: only a gap that spans a window boundary costs the windows around it; a gap inside one window does not.
+  - A window whose PostgreSQL write failed WAS observed: it is retried, never skipped. Existing candles are never
+    overwritten by a skip (a skip writes nothing). RECOVER_UNOBSERVED_WINDOWS = True restores the old rebuild.
+
+Candle recovery (missing / partial windows) - used for windows with a failed write, for unclassified trades, and
+for unobserved windows only when RECOVER_UNOBSERVED_WINDOWS is True
   - A floorsheet has no trade time. Every stored trade therefore keeps an OBSERVATION INTERVAL
     [seen_since, seen_at]: the previous good scrape and the scrape that first saw it. A trade whose interval lies
     inside one window belongs to that window. A trade whose interval spans several windows (scrapes were missed)
@@ -90,7 +101,8 @@ Daily lifecycle (one cycle, any start time)
                      opened RESOURCE_LEAD_SECONDS (90s) before 10:52, startup recovery runs, Chrome starts 60s before,
                      the pre-open fetch runs at 10:52 and the engine idles until 11:00.
   - 10:52-11:00:     pre-open fetch at once (stored rows are never duplicated), idle until 11:00.
-  - 11:00-15:05:     market-day check, then the regular loop. Missed windows are rebuilt by the recovery path.
+  - 11:00-15:05:     market-day check, then the regular loop. A 15m / 1h window that was not observed from its start to
+                     its end (late start, restart, a gap across a boundary) is SKIPPED: it never gets a candle.
   - after 15:05:     one catch-up scrape + completeness check + finalization.
   - After finalization / a confirmed no-trading day: complete PostgreSQL sync, WAL checkpoint + verified snapshot, close
     SQLite, PostgreSQL and Chrome, clear in-memory caches (release_resources). Durable data (trades, candles, window
@@ -226,7 +238,13 @@ IDLE_WAITS_SECONDS = (3, 5, 8)      # no new rows: re-check after 3s, 5s, 8s ...
 IDLE_FINAL_WAIT_SECONDS = 60        # ... then 1 minute; still nothing -> restart the browser and resume
 STALE_BANNER_SECONDS = 300          # warn when the page "As of" time is older than this
 CYCLE_BACKOFF_SECONDS = (2, 4, 8)   # 3 attempts per cycle
-GAP_SECONDS = 240                   # gap between good cycles that makes spanned windows 'partial'
+GAP_SECONDS = 240                   # (legacy; gap detection is boundary based now - see unobserved_windows)
+# A 15m / 1h window that was NOT observed from its first to its last second (late start, restart, missed scrapes
+# across a boundary) gets NO candle: it is recorded as 'skipped' and the next fully observed window is the first one
+# written. True restores the previous behaviour for such windows (rebuild them through recover_window as
+# recovered / estimated / flat candles). Windows with a failed PostgreSQL write are NOT affected: they were observed
+# and are always retried.
+RECOVER_UNOBSERVED_WINDOWS = False
 LIVE_WRITE_GRACE_SECONDS = 120      # a window written later than this after its due time is 'recovered', not 'live'
 RECONCILE_RETRY_WAITS_SECONDS = (2, 5, 10)   # end-of-session reconciliation retries after PostgreSQL errors
 
@@ -551,6 +569,46 @@ def window_end(start: datetime, minutes: int) -> datetime:
     raise ValueError(f"{start} is not a window start of the {minutes}-minute grid")
 
 
+def first_observable_window(day: date, minutes: int, observing_from: datetime) -> tuple[datetime, datetime] | None:
+    """First window of `day` that can be a complete candle when observation starts at `observing_from` (the first
+    good scrape, NOT the process start): the first one whose START is not earlier than observing_from minus
+    BOUNDARY_SLACK_SECONDS. The grid never moves with the start time - only the choice of window does.
+      13:47 -> 15m 14:00-14:15, 1h 14:00-15:00     14:10 -> 15m 14:15-14:30, 1h None (the session ends at 15:00)
+      12:00:03 -> 15m 12:00-12:15 (a scrape right after the boundary joins that window)
+    None = no complete window is left today."""
+    cutoff = observing_from.astimezone(NPT) - timedelta(seconds=BOUNDARY_SLACK_SECONDS)
+    for start, end in window_schedule(day, minutes):
+        if start >= cutoff:
+            return start, end
+    return None
+
+
+def unobserved_windows(day: date, minutes: int, last_ok: datetime | None,
+                       now: datetime) -> list[tuple[datetime, datetime]]:
+    """Windows of `day` (one timeframe) whose candle must NOT be written because their trades cannot be attributed
+    with certainty, given the scrape just read at `now` and the previous good scrape of the same day (`last_ok`;
+    None = the first scrape of the day, i.e. a fresh / late start). Pure function, no I/O.
+
+      * fresh start: nothing before `now` was observed -> every window that STARTED earlier than now - slack
+        (the one in progress included). A scrape within BOUNDARY_SLACK_SECONDS after a boundary joins the window
+        that starts there (boundary_stamp puts the trades it finds into the window that just closed).
+      * after a gap: only when a window boundary lies inside the blind span (last_ok, now - slack). The trades
+        found now would be stamped into one window although they happened on both sides of the boundary: the
+        window that ends there and the one that starts there are both unobserved (and every window in between).
+        A gap that stays inside ONE window loses nothing: every trade found afterwards belongs to it.
+      * a normal cycle (scrapes at hh:mm:03, a boundary right before the scrape) never flags anything."""
+    slack = timedelta(seconds=BOUNDARY_SLACK_SECONDS)
+    now = now.astimezone(NPT)
+    horizon = now - slack
+    sched = window_schedule(day, minutes)
+    if last_ok is None:
+        return [(s, e) for s, e in sched if s < horizon]
+    ref = max(last_ok.astimezone(NPT), at(day, MARKET_OPEN))
+    if horizon <= ref or not any(ref < b < horizon for s, e in sched for b in (s, e)):
+        return []
+    return [(s, e) for s, e in sched if s < horizon and e > ref]
+
+
 def next_session_start(now: datetime) -> datetime:
     """Tomorrow's first slot: the pre-open fetch (10:52). Every calendar day is a candidate: a day without trades is
     found out from the contract numbers inside run_session and costs one short wake-up."""
@@ -750,6 +808,7 @@ class ReconcileSummary:
     pending: int = 0              # nothing written; reason recorded; retried when source data changes
     write_failures: int = 0
     unverified: int = 0           # PostgreSQL unreachable: presence could not be checked
+    skipped: int = 0              # not observed from start to end: deliberately NO candle (see unobserved_windows)
     db_unavailable: bool = False
 
     def add(self, res: WriteResult) -> None:
@@ -764,6 +823,8 @@ class ReconcileSummary:
             self.incomplete += 1
         elif res.outcome == "failed":
             self.write_failures += 1
+        elif res.outcome == "skipped" and res.reason == "not_fully_observed":
+            self.skipped += 1
         else:
             self.pending += 1
 
@@ -774,7 +835,7 @@ class ReconcileSummary:
     def line(self) -> str:
         return (f"candle reconciliation [{self.reason}]: expected={self.expected} present_in_db={self.present} "
                 f"missing_in_db={self.missing} live={self.live} recovered={self.recovered} estimated={self.estimated} "
-                f"adopted={self.adopted} incomplete={self.incomplete} pending={self.pending} "
+                f"adopted={self.adopted} skipped={self.skipped} incomplete={self.incomplete} pending={self.pending} "
                 f"db_write_failures={self.write_failures} unverified={self.unverified}")
 
 
@@ -1087,7 +1148,7 @@ class LocalStore:
             );
             CREATE TABLE IF NOT EXISTS window_state (
                 timeframe TEXT NOT NULL, bucket_start TEXT NOT NULL,
-                state TEXT NOT NULL,              -- closed | incomplete | pending | write_failed
+                state TEXT NOT NULL,              -- closed | incomplete | pending | write_failed | skipped
                 candle_status TEXT, reason TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, fingerprint TEXT,
                 symbols_written INTEGER NOT NULL DEFAULT 0, symbols_unresolved INTEGER NOT NULL DEFAULT 0,
@@ -1294,6 +1355,35 @@ class LocalStore:
     def mark_partial(self, timeframe: str, bucket: str) -> None:
         self.con.execute("INSERT OR IGNORE INTO partial_windows VALUES (?, ?)", (timeframe, bucket))
         self.con.commit()
+
+    def is_skipped(self, timeframe: str, bucket: str) -> bool:
+        """The window was not observed from its start to its end: no candle is ever generated for it."""
+        return self.con.execute(
+            "SELECT 1 FROM window_state WHERE timeframe = ? AND bucket_start = ? AND state = 'skipped'",
+            (timeframe, bucket)).fetchone() is not None
+
+    def mark_skipped(self, timeframe: str, bucket: str, reason: str = "not_fully_observed") -> bool:
+        """Record a window as skipped (terminal, survives restarts through the SQLite snapshot). A window that was
+        already written (closed) is never touched. True = newly recorded."""
+        if self.is_closed(timeframe, bucket):
+            return False
+        st = self.get_window_state(timeframe, bucket)
+        if st and st["state"] in ("skipped", "closed"):
+            return False
+        self.set_window_state(timeframe, bucket, "skipped", reason=reason)
+        return True
+
+    def unpriced_symbols(self, trade_date: date, before_iso: str) -> set[str]:
+        """Symbols whose newest price before `before_iso` is unknown: trades of unknown session (a late start's first
+        look at the floorsheet) and no CONTINUOUS trade before it. A flat candle for them would show an old
+        previous-day price as if it were current, so none is written."""
+        cur = self.con.execute(
+            """SELECT DISTINCT symbol FROM trades
+               WHERE trade_date = ? AND seen_at < ? AND COALESCE(session_type, 'UNCLASSIFIED') = 'UNCLASSIFIED'
+                 AND symbol NOT IN (SELECT symbol FROM trades WHERE trade_date = ? AND seen_at < ?
+                                    AND session_type = 'CONTINUOUS')""",
+            (trade_date.isoformat(), before_iso, trade_date.isoformat(), before_iso))
+        return {r[0] for r in cur}
 
     def day_has_partial(self, day: date) -> bool:
         """Any 15m / 1h window of this day flagged partial (used for the 1d candle)."""
@@ -3019,30 +3109,22 @@ def build_recovery_candles(timeframe: str, start: datetime, end: datetime, trade
 
 
 def mark_gap_partials(store: LocalStore, last_ok: datetime | None, now: datetime) -> None:
-    """If we were not scraping for a while, trades found now may belong to
-    earlier windows. Flag every window between the last good cycle and now as
-    'partial' (per timeframe) so downstream code knows they are approximate."""
+    """Flag the windows that were NOT observed from their start to their end (see unobserved_windows) as partial AND
+    skipped, per timeframe. `last_ok` = the previous good scrape (any day), `now` = the scrape just read. A skipped
+    window never gets a candle (write_window); partial keeps feeding the 1d status (day_has_partial)."""
+    now = now.astimezone(NPT)
     day = now.date()
-    open_dt = at(day, MARKET_OPEN)
-    fresh_day = not (last_ok and last_ok.astimezone(NPT).date() == day)
-    ref = open_dt if fresh_day else last_ok
-    ref = max(ref.astimezone(NPT), open_dt)
-    # First scrape of the day AFTER the open (late start): it holds every trade since the open, whose time is
-    # unknown, so the windows from the open up to now (the current one included) are never trusted.
-    unseen_start = fresh_day and (now - open_dt).total_seconds() > BOUNDARY_SLACK_SECONDS
-    if not unseen_start and (now - ref).total_seconds() <= GAP_SECONDS:
-        return
+    if now < at(day, MARKET_OPEN):
+        return                                  # before the continuous session there is no window to lose
+    same_day = last_ok is not None and last_ok.astimezone(NPT).date() == day
     for name, minutes, _col in ALL_TIMEFRAMES:      # always tracked, whatever --timeframes selects
-        first, last = bucket_start(ref, minutes), bucket_start(now, minutes)
-        if first == last and not unseen_start:
-            continue
-        for start, end in window_schedule(day, minutes):
-            if first <= start <= last:
-                if not store.is_partial(name, start.isoformat()) and name != "1d":
-                    ev("MISSED_WINDOW_DETECTED", level=logging.WARNING, session=SESSION_CONTINUOUS, stage="recovery",
-                       window=(start, end), timeframe=name,
-                       msg="window was not watched live: it is rebuilt from the stored observation intervals")
-                store.mark_partial(name, start.isoformat())
+        for start, end in unobserved_windows(day, minutes, last_ok if same_day else None, now):
+            label = start.isoformat()
+            store.mark_partial(name, label)
+            if name != "1d" and store.mark_skipped(name, label):
+                ev("MISSED_WINDOW_DETECTED", level=logging.WARNING, session=SESSION_CONTINUOUS, stage="candles",
+                   window=(start, end), timeframe=name,
+                   msg="window was not observed from its start to its end: no candle is generated for it")
 
 
 _UNSET = object()
@@ -3251,6 +3333,7 @@ class Engine:
         # Checked on every successful scrape, not only when rows arrive.
         last_ok = self.store.get_last_ok()
         mark_gap_partials(self.store, last_ok, res.loaded_at)
+        self.safe(lambda: self._announce_first_windows(last_ok, res.loaded_at), "candle start announcement")
         stamp = boundary_stamp(res.loaded_at, last_ok)
         # Observation interval of the new trades: they appeared after the previous good scrape of this day (or the
         # open, on the first scrape) and no later than this scrape. See classify_trade.
@@ -3308,6 +3391,26 @@ class Engine:
         log.info("cycle %s timing | scrape=%.1fs db=%.1fs",
                  res.loaded_at.strftime("%H:%M:%S"), scrape_s, time.monotonic() - t_db)
         return inserted
+
+    def _announce_first_windows(self, last_ok: datetime | None, loaded_at: datetime) -> None:
+        """First good scrape of a trading day after the open: say which windows are skipped and which one is the
+        first complete candle (the next window is awaited, scraping and the daily snapshot go on meanwhile)."""
+        t = loaded_at.astimezone(NPT)
+        d = t.date()
+        if d < NEW_SCHEDULE_FROM or t < at(d, MARKET_OPEN) or t >= at(d, MARKET_CLOSE):
+            return
+        if last_ok is not None and last_ok.astimezone(NPT).date() == d:
+            return
+        late = (t - at(d, MARKET_OPEN)).total_seconds() > BOUNDARY_SLACK_SECONDS
+        parts = []
+        for name, minutes, _col in ALL_TIMEFRAMES:
+            if name == "1d":
+                continue
+            first = first_observable_window(d, minutes, t)
+            parts.append(f"{name}: " + (f"{first[0]:%H:%M}-{first[1]:%H:%M}" if first else "none left today"))
+        ev("CANDLE_WINDOWS_PLANNED", session=SESSION_CONTINUOUS, stage="candles",
+           msg=(f"first scrape {t:%H:%M:%S}: " + ("earlier / in-progress windows are skipped, " if late else "")
+                + "first complete candle -> " + " | ".join(parts)))
 
     def _insert_classified(self, d: date, stamp: datetime, rows: list[TradeRow], since: datetime,
                            loaded_at: datetime, prior_ok: datetime | None) -> int:
@@ -3625,6 +3728,9 @@ class Engine:
             for name, column, start, end in self._due_windows(d, now, final):
                 if self.store.is_closed(name, start.isoformat()):
                     continue
+                if column != "bucket1d" and not RECOVER_UNOBSERVED_WINDOWS \
+                        and self.store.is_skipped(name, start.isoformat()):
+                    continue                    # not observed from start to end: deliberately without a candle
                 res = self._run_window(name, column, start, end, now)
                 summary.add(res)
                 if res.outcome == "failed":
@@ -3639,6 +3745,8 @@ class Engine:
         now = now or npt_now()
         minutes = next(m for n, m, _c in ALL_TIMEFRAMES if n == timeframe)
         end = end or window_end(start, minutes)
+        if column != "bucket1d" and not RECOVER_UNOBSERVED_WINDOWS and self.store.is_skipped(timeframe, label):
+            return WriteResult("skipped", reason="not_fully_observed")      # never a partial / estimated / flat candle
         if column != "bucket1d" and self.store.is_partial(timeframe, label):
             return self.recover_window(timeframe, column, start, end, label, now)
         return self._write_live_window(timeframe, column, start, end, label, now)
@@ -3676,8 +3784,9 @@ class Engine:
         previous.update({s: _money(rc) for s, rc in
                          self.store.last_rates_before(start.date(), start.isoformat()).items()})
         flat = 0
+        unpriced = self.store.unpriced_symbols(start.date(), start.isoformat()) if not daily else set()
         for symbol, prev_close in previous.items():
-            if symbol in traded:
+            if symbol in traded or symbol in unpriced:
                 continue
             flat += 1
             rows.append({
@@ -3809,6 +3918,9 @@ class Engine:
                     else:
                         summary.adopted += 1
                     continue
+                if column != "bucket1d" and not RECOVER_UNOBSERVED_WINDOWS and self.store.is_skipped(name, label):
+                    summary.skipped += 1        # accounted for: skipped on purpose, there is nothing to recover
+                    continue
                 summary.missing += 1
                 if self.store.is_closed(name, label):
                     log.warning("candles %s %s are marked closed locally but MISSING in PostgreSQL: reopening",
@@ -3821,7 +3933,7 @@ class Engine:
                 res = self._run_window(name, column, start, end, now)
                 summary.add(res)
         accounted = summary.live + summary.recovered + summary.estimated + summary.adopted + summary.incomplete \
-            + summary.pending + summary.write_failures + summary.unverified
+            + summary.pending + summary.write_failures + summary.unverified + summary.skipped
         log.log(logging.WARNING if (summary.incomplete or summary.pending or summary.write_failures
                                     or summary.unverified) else logging.INFO, summary.line())
         if accounted != summary.expected:
@@ -4168,13 +4280,14 @@ class Engine:
 
     # ---- one daily cycle -------------------------------------------------
     def run_session(self, once: bool = False) -> None:
-        """One daily cycle, from ANY start time (the NEPSE timetable, never the start time, defines the sessions):
+        """One daily cycle, from ANY start time (the NEPSE timetable, never the start time, defines the sessions;
+        the start time only decides which window is the first complete one - see first_observable_window):
 
           before 10:52   sleep with nothing open -> open resources 90s ahead -> startup recovery -> 10:52 pre-open
                          fetch (stored PRE_OPEN) -> idle -> 11:00
           10:52-11:00    startup recovery -> immediate pre-open fetch (already stored rows are never duplicated) -> 11:00
-          11:00-15:05    startup recovery (missed windows) -> market-day check -> regular loop; missed windows go
-                         through the recovery path
+          11:00-15:05    startup recovery -> market-day check -> regular loop; windows not observed from their
+                         start are skipped (RECOVER_UNOBSERVED_WINDOWS=True brings back the old recovery path)
           after 15:05    catch-up scrape + completeness check + finalization
         Then: finalize, synchronize, mark the cycle done, (the caller releases the resources)."""
         today = npt_now().date()
@@ -4243,7 +4356,7 @@ class Engine:
         set_log_context(stage="continuous", session=SESSION_CONTINUOUS)
         ev("CONTINUOUS_SESSION_STARTED", force=self.force, db=self.sink is not None,
            msg="floorsheet engine running" + ("" if npt_now() < open_dt + timedelta(seconds=30) else
-                                              " (late start: missed windows are recovered, not skipped)"))
+                                              " (late start: windows not observed from their start are skipped)"))
         phase = None
         while True:
             if not self.force and npt_now() >= close_dt:
