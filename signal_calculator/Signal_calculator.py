@@ -48,20 +48,34 @@ APScheduler is NO LONGER used (the session engine is the only scheduler).
 
 Daily session (all times Asia/Kathmandu; every slot is idempotent and recorded in a stage ledger)
 -------------------------------------------------------------------------------------------------
-There is NO pre-market / pre-session calculation. Nothing is calculated before the first market candle
-(10:45-11:00) has completed. Every calculation slot runs at its candle's END (+SIGNAL_SETTLE_SECONDS, 20 s) and
-refuses to run earlier.
+There is NO pre-market / pre-session calculation. The intraday candle grid starts at 11:00, so nothing is calculated
+before the first candle (11:00-11:15) has completed; the old 10:45-11:00 candle is NOT scheduled. Every calculation
+slot runs at its candle's END (+SIGNAL_SETTLE_SECONDS, 20 s) and refuses to run earlier.
 
 | NPT   | Stage      | What happens |
 |-------|------------|--------------|
 | 10:25 | init       | wake: DB health check, schema check, daily-alias resolution, UPSERT strategy (health only, no calculation) |
-| 11:00 | tick 15m   | candle 10:45-11:00 (the first market candle) |
-| 11:05 | confirm    | market-day decision (11:05:30): a candle dated today must exist, else "no trading data today" -> exit |
-| 11:15 ... 15:00 | tick 15m | every 15 minutes: 11:15 -> 11:00-11:15 ... 15:00 -> 14:45-15:00 (17 ticks in total) |
-| 12:00 13:00 14:00 15:00 | tick 1h | candles 11:00-12:00, 12:00-13:00, 13:00-14:00, 14:00-15:00 |
+| 11:15 ... 15:00 | tick 15m | every 15 minutes: 11:15 -> 11:00-11:15 ... 15:00 -> 14:45-15:00 (16 ticks in total) |
+| 11:20 | confirm    | market-day decision (11:20:30, after the first candle was written): a candle dated today must exist, else "no trading data today" -> exit |
+| 12:00 13:00 14:00 15:00 | tick 1h | candles 11:00-12:00, 12:00-13:00, 13:00-14:00, 14:00-15:00 (4 ticks), run CONCURRENTLY with the 15m tick of the same boundary |
 | 15:05 | daily      | the COMPLETED daily candle of today; only when validated (READY), else retried; never before 15:00 |
 | 15:08 | wrapup     | leftovers + corrected candles, verify completeness; daily is NOT calculated here unless validated |
 | 15:35 | idle       | loop mode: log idle, sleep until next 10:25. --single-day: exits right after wrap-up instead |
+
+Concurrency and locking (thread level; the PostgreSQL advisory lock below still protects the process level)
+------------------------------------------------------------------------------------------------------------
+At the shared boundaries 12:00 / 13:00 / 14:00 / 15:00 the 15m tick and the 1h tick are due together. They run
+CONCURRENTLY, one worker thread per timeframe (``SignalSession._run_concurrently``), each with its own readiness wait
+(SIGNAL_READY_TIMEOUT), its own processing cycle, its own SQLAlchemy sessions (one ``SessionLocal()`` per batch,
+closed in a ``with``/``finally``; a Session is NEVER shared between threads) and its own failure / retry bookkeeping.
+Everything else (init, confirm, daily, wrap-up) is a scheduler barrier and runs alone.
+
+| Level | Mechanism | Protects |
+|-------|-----------|----------|
+| process | PostgreSQL SESSION advisory lock (``ProcessLock``), held for the whole session; ``--no-lock`` disables it | two calculator processes running at once |
+| scheduler | ``SessionState._lock`` (ledger), ``_sched_lock`` + in-flight set (a slot never runs twice), ``_day_lock``, ``SessionStats._lock``, ``ProcessLock._guard`` (one heartbeat connection) | slot scheduling, ledger writes, statistics, the lock connection |
+| worker | per-LOGICAL-timeframe lock in ``run_cycle`` (``1day`` / ``1d`` share one) | two cycles of the SAME timeframe overlapping; 15m and 1h do NOT block each other |
+| database | one transaction per batch, atomic ``INSERT .. ON CONFLICT DO UPDATE`` guarded against older data, UNIQUE(stock_symbol, timeframe) | corrupt / lost writes (15m and 1h write disjoint rows) |
 
 Each tick first polls the candle table until the expected window is READY (SIGNAL_READY_TIMEOUT), then
 calculates, and on EVERY tick also recalculates symbols whose source candles anywhere in their calculation
@@ -88,23 +102,24 @@ Settings (environment)
 ----------------------
 SIGNAL_TRADING_DAYS (default: all days), SIGNAL_HOLIDAYS, SIGNAL_NAIVE_TZ, SIGNAL_BATCH_SIZE (25),
 SIGNAL_LOOKBACK (300; see warmup_study.py), SIGNAL_STABLE_CANDLES (200), SIGNAL_STRICT_WARMUP (0),
-SIGNAL_SESSION_FIRST_CANDLE (10:45; 10:30 restores use of the pre-open candle), SIGNAL_DAILY_TIMEFRAME,
+SIGNAL_SESSION_FIRST_CANDLE (11:00; 10:45 keeps LEGACY 10:45 candles as indicator history, 10:30 the pre-open one), SIGNAL_DAILY_TIMEFRAME,
 SIGNAL_READY_MIN_COVERAGE (0.5), SIGNAL_READY_STABLE_POLLS (2), SIGNAL_DAILY_REQUIRE_POST_CLOSE (0),
 SIGNAL_STALE_EVERY_TICK (1), SIGNAL_LOCK_NAME, SIGNAL_SETTLE_SECONDS (20), SIGNAL_READY_TIMEOUT (90),
 SIGNAL_DB_RETRIES (3), SIGNAL_DB_RETRY_DELAY (2), SIGNAL_CANDLE_TABLE, SIGNAL_INDICATOR_TABLE, SIGNAL_STATE_PATH,
 LOG_LEVEL (DEBUG shows each symbol).
 
-Concurrency: --run and --once take a PostgreSQL SESSION advisory lock (pg_try_advisory_lock) on one dedicated
+Process lock: --run and --once take a PostgreSQL SESSION advisory lock (pg_try_advisory_lock) on one dedicated
 connection; a second process exits 0 without work. --no-lock disables it. The lock needs a DIRECT / session-mode
 connection (a transaction-mode pooler is detected and refused). Also set a GitHub `concurrency:` group.
 
 ## Check before the first write
 1. `--diagnose`: if candle_start is `timestamp without time zone` and shows Nepal wall-clock
    values, set `SIGNAL_NAIVE_TZ=Asia/Kathmandu` (default `UTC`). With timestamptz the setting is ignored.
-2. Candle grid: the floorsheet engine is documented to write 15m candles at 10:30, 10:45, 11:00 ...; 1h candles at
+2. Candle grid: the floorsheet engine is expected to write 15m candles at 11:00, 11:15 ... 14:45; 1h candles at
    11:00 ... 14:00; the 1d candle at 11:00 (NOT verified against the scraper by this code). Intraday candles that
-   start before SIGNAL_SESSION_FIRST_CANDLE (10:45) or at/after 15:00 are not market-session candles: they are
-   excluded from calculation AND history, in SQL and in Python.
+   start before SIGNAL_SESSION_FIRST_CANDLE (11:00) or at/after 15:00 are not market-session candles: they are
+   excluded from calculation AND history, in SQL and in Python (legacy 10:45 candles of earlier days included;
+   set SIGNAL_SESSION_FIRST_CANDLE=10:45 to keep them as history).
 3. Compare a few values with your charting tool. Check `volume_sma_20` convention (below).
 
 ## Conventions and limits
@@ -128,7 +143,7 @@ connection (a transaction-mode pooler is detected and refused). Also set a GitHu
 | "No UNIQUE constraint" warning | --print-sql query 6, then the index SQL (--print-sql) |
 | numeric field overflow | query 9; widen the column (rvol_20 can be large) |
 | Symbol has no row | fewer than 9 candles, or search log for FAILED |
-| Session ended "no trading data" on a trading day | the floorsheet engine wrote no candle by 11:05; re-run the workflow later: the confirm slot is re-checked and the day is caught up |
+| Session ended "no trading data" on a trading day | the floorsheet engine wrote no candle by 11:20; re-run the workflow later: the confirm slot is re-checked and the day is caught up |
 | Job missed | re-run the workflow (or `--once --force`): missed slots are caught up |
 
 Calculation conventions
@@ -173,7 +188,8 @@ import sys
 import tempfile
 import threading
 import time as time_module
-from dataclasses import dataclass
+from concurrent.futures import ALL_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -221,8 +237,8 @@ _TIMEFRAME_LENGTH = {
     "1d": pd.Timedelta(days=1),  # legacy alias
 }
 _DAILY_TIMEFRAMES = {"1day", "1d"}
-# Typical completed candles per NEPSE trading day (10:45-15:00 session); only used to bound SQL scans.
-_CANDLES_PER_DAY = {"15m": 17, "1h": 4, "1day": 1, "1d": 1}
+# Typical completed candles per NEPSE trading day (11:00-15:00 session: 16 x 15m, 4 x 1h); only used to bound SQL scans.
+_CANDLES_PER_DAY = {"15m": 16, "1h": 4, "1day": 1, "1d": 1}
 
 MARKET_TZ = "Asia/Kathmandu"
 MARKET_CLOSE = time(15, 0)
@@ -236,11 +252,12 @@ def _env_time(name: str, default: str) -> time:
         raise ValueError(f"{name} must be HH:MM, got {raw!r}") from exc
 
 
-# First valid INTRADAY candle start of a session (NPT). The first 15m candle is the real market period
-# 10:45-11:00. Candles that start earlier (e.g. the 10:30 pre-open candle some writers emit) are not
-# market-session candles: they are never calculated on and never used as indicator history.
-# SIGNAL_SESSION_FIRST_CANDLE=10:30 restores the old behaviour.
-SESSION_FIRST_CANDLE = _env_time("SIGNAL_SESSION_FIRST_CANDLE", "10:45")
+# First valid INTRADAY candle start of a session (NPT). On the current NEPSE candle grid the first 15m candle is
+# 11:00-11:15 (the old 10:45-11:00 candle no longer exists in the schedule). Candles that start earlier (the
+# legacy 10:45 candle, the 10:30 pre-open candle) are not market-session candles: they are never calculated on and
+# never used as indicator history. SIGNAL_SESSION_FIRST_CANDLE=10:45 keeps LEGACY 10:45 candles as history only
+# (the schedule below never calculates a 10:45 candle either way); 10:30 restores the oldest behaviour.
+SESSION_FIRST_CANDLE = _env_time("SIGNAL_SESSION_FIRST_CANDLE", "11:00")
 # Zone of the values in a "timestamp WITHOUT time zone" column (ignored for timestamptz).
 NAIVE_TZ = os.getenv("SIGNAL_NAIVE_TZ", "UTC")
 ZoneInfo(NAIVE_TZ)  # fail fast on a typo; the name is also interpolated into SQL, so keep it a plain identifier
@@ -330,6 +347,8 @@ def _as_naive(value: datetime) -> datetime:
     return _utc(value).tz_convert(NAIVE_TZ).tz_localize(None).to_pydatetime()
 
 
+# Shared by the timeframe workers WITHOUT a lock on purpose: the values are DDL facts that never change during a run, so
+# two workers racing on a first lookup merely run the same read-only query twice and store the same value.
 _COLUMN_TYPE_CACHE: dict[tuple[str, str], str] = {}
 
 
@@ -888,15 +907,18 @@ def run_self_test() -> bool:
 NPT = ZoneInfo(MARKET_TZ)  # UTC+05:45, no DST
 
 WAKE_TIME = time(10, 25)             # wake: health + schema check ONLY (no calculation before a candle completes)
-OPEN_TIME = time(11, 0)              # first tick (11:00) processes the first market candle 10:45-11:00
+OPEN_TIME = time(11, 0)              # the intraday candle grid starts here: first candle 11:00-11:15
+FIRST_TICK_TIME = time(11, 15)       # first calculation: the first 15m candle (11:00-11:15) has just completed
 CLOSE_TIME = time(15, 0)             # market closes
 DAILY_TIME = time(15, 5)             # daily (1d) processing
 WRAPUP_TIME = time(15, 8)            # leftovers + corrected candles, verification, summary
 SLEEP_TIME = time(15, 35)            # idle until the next wake
-NO_TRADE_DECISION = time(11, 5)      # the confirm slot (11:05:30): no candle dated today -> no trading data
+NO_TRADE_DECISION = time(11, 20)     # the confirm slot (11:20:30): no candle dated today -> no trading data
+#                                      (must come AFTER the first candle is written at 11:15, never before it)
 CONFIRM_SECOND = 30
 TICK_MINUTES = (0, 15, 30, 45)
-# Hourly ticks at 12:00, 13:00, 14:00, 15:00 close the 11:00-12:00 ... 14:00-15:00 candles.
+# Hourly ticks at 12:00, 13:00, 14:00, 15:00 close the 11:00-12:00 ... 14:00-15:00 candles. At these four shared
+# boundaries the 15m and the 1h tick are executed CONCURRENTLY (see SignalSession._run_batch).
 HOURLY_EXECUTION_HOURS = (12, 13, 14, 15)
 
 # ---- candle readiness (see classify_readiness) ----
@@ -967,7 +989,7 @@ def is_trading_day(d: date) -> bool:
 
 
 def next_session_start(now: datetime) -> datetime:
-    """Next wake-up: 10:25 tomorrow. Every day is a candidate; a day without candles ends itself at 11:05."""
+    """Next wake-up: 10:25 tomorrow. Every day is a candidate; a day without candles ends itself at the 11:20 confirmation."""
     return at(now.astimezone(NPT).date() + timedelta(days=1), WAKE_TIME)
 
 
@@ -1003,10 +1025,11 @@ def build_day_schedule(day: date, settle: Optional[int] = None) -> list[Slot]:
         Slot(at(day, WAKE_TIME), "init", "init"),
         Slot(at(day, NO_TRADE_DECISION, CONFIRM_SECOND), "confirm", "confirm"),
     ]
-    boundary = open_dt
+    boundary = at(day, FIRST_TICK_TIME)
     while boundary <= close_dt:
         hhmm = boundary.strftime("%H%M")
-        # each 15m tick processes the candle that ended at its boundary: 11:00 -> 10:45-11:00 ... 15:00 -> 14:45-15:00
+        # each 15m tick processes the candle that ended at its boundary: 11:15 -> 11:00-11:15 ... 15:00 -> 14:45-15:00
+        # (16 ticks; there is NO 11:00 tick, i.e. the old 10:45-11:00 candle is never scheduled)
         slots.append(Slot(boundary + timedelta(seconds=s), "tick", f"tick:15m:{hhmm}", ("15m",),
                           boundary - timedelta(minutes=15)))
         if boundary.minute == 0 and boundary.hour in HOURLY_EXECUTION_HOURS:
@@ -1044,6 +1067,24 @@ def plan_due(due: Sequence[Slot], now: datetime, grace: int = MISFIRE_GRACE_SECO
         else:
             plan.append((s, "late" if late else "normal"))
     return plan
+
+
+def plan_batches(plan: Sequence[tuple[Slot, str]]) -> list[list[tuple[Slot, str]]]:
+    """Split a catch-up plan into execution batches (pure function, unit-tested).
+
+    Consecutive ``tick`` entries form ONE batch: they belong to different timeframes (15m / 1h) that are independent
+    and are executed concurrently (at the shared 12:00 / 13:00 / 14:00 / 15:00 boundaries, or when a catch-up has
+    both due). Every other stage (init, confirm, daily, wrapup, idle) is a batch of its own and therefore a barrier:
+    it starts only after everything before it has finished, and nothing after it starts earlier. The daily stage is
+    thus never mixed into the intraday concurrency. Order inside a batch is the plan (time) order.
+    """
+    batches: list[list[tuple[Slot, str]]] = []
+    for entry in plan:
+        if entry[0].stage == "tick" and batches and batches[-1][0][0].stage == "tick":
+            batches[-1].append(entry)
+        else:
+            batches.append([entry])
+    return batches
 
 
 # ==========================================================================
@@ -1248,8 +1289,26 @@ class TimeframeResult:
         return max(self.candidates - self.pending, 0) + self.insufficient
 
 
+# Symbols already known to have too little history. add() / membership are single atomic operations; clear() only
+# happens in the init stage, which is a scheduler barrier (no worker runs then), so no extra lock is needed.
 _INSUFFICIENT: set[tuple[str, str, pd.Timestamp]] = set()
-_RUN_LOCK = threading.Lock()  # serialises cycles even if invoked from several threads
+
+# Thread-level protection of the processing core. The former global ``_RUN_LOCK`` serialised EVERY cycle, which made
+# the 15m and the 1h job of a shared boundary wait for each other. It now only guards the tiny registry of
+# per-timeframe locks (held for microseconds, never while processing); the work itself is serialised per LOGICAL
+# timeframe: two cycles of the SAME timeframe never overlap, different timeframes do not block each other.
+_RUN_LOCK = threading.Lock()
+_TIMEFRAME_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _timeframe_lock(timeframe: str) -> threading.Lock:
+    """The lock of one logical timeframe (the daily aliases ``1day`` / ``1d`` share ONE lock)."""
+    key = CANONICAL_DAILY if timeframe in _DAILY_TIMEFRAMES else timeframe
+    with _RUN_LOCK:
+        lock = _TIMEFRAME_LOCKS.get(key)
+        if lock is None:
+            lock = _TIMEFRAME_LOCKS[key] = threading.Lock()
+        return lock
 
 
 def find_latest_completed(session: Session, timeframe: str, as_of: datetime) -> dict[str, pd.Timestamp]:
@@ -1515,30 +1574,35 @@ def process_timeframe(timeframe: str, as_of: datetime, recompute: bool = False,
 
 def run_cycle(timeframes: Sequence[str], as_of: Optional[datetime] = None,
               force: bool = False, recompute: bool = False, stale_only: bool = False) -> list[TimeframeResult]:
-    """Run one processing cycle for the given timeframes (serialised, trading-day gated)."""
+    """Run one processing cycle for the given timeframes (trading-day gated).
+
+    The timeframes of ONE call run one after another; each is guarded by its own per-timeframe lock, so concurrent
+    calls for DIFFERENT timeframes (the 15m and 1h workers of a shared boundary) run in parallel while two calls for
+    the SAME timeframe are serialised. A failing timeframe never stops or poisons the others.
+    """
     as_of = as_of or now_npt()
     if not force and not is_trading_day(as_of.astimezone(NPT).date()):
         logger.info("Skipping %s: %s is not a trading day", list(timeframes), as_of.date())
         return []
     results: list[TimeframeResult] = []
-    with _RUN_LOCK:
-        for tf in timeframes:
-            started = time_module.monotonic()
-            try:
+    for tf in timeframes:
+        started = time_module.monotonic()
+        try:
+            with _timeframe_lock(tf):
                 r = process_timeframe(tf, as_of, recompute, stale_only)
-            except Exception:  # noqa: BLE001 - one timeframe must not block the others
-                logger.exception("[%s] timeframe failed", tf)
-                r = TimeframeResult(tf, failed_batches=1)
-            results.append(r)
-            logger.info(
-                "[%s] CYCLE as_of=%s candle=%s symbols=%d pending=%d skipped=%d | DB write: ok=%d (inserted=%d "
-                "updated=%d unchanged=%d, committed) corrections=%d provisional=%d insufficient_history=%d "
-                "calc_failures=%d failed_batches=%d (%.1fs)",
-                tf, as_of.strftime("%Y-%m-%d %H:%M:%S%z"),
-                r.latest_candle.tz_convert(NPT).strftime("%Y-%m-%d %H:%M") if r.latest_candle is not None else "-",
-                r.candidates, r.pending, r.skipped, r.upserted, r.inserted, r.updated, r.unchanged, r.corrections,
-                r.provisional, r.insufficient, r.calc_failures, r.failed_batches,
-                time_module.monotonic() - started)
+        except Exception:  # noqa: BLE001 - one timeframe must not block the others
+            logger.exception("[%s] timeframe failed", tf)
+            r = TimeframeResult(tf, failed_batches=1)
+        results.append(r)
+        logger.info(
+            "[%s] CYCLE as_of=%s candle=%s symbols=%d pending=%d skipped=%d | DB write: ok=%d (inserted=%d "
+            "updated=%d unchanged=%d, committed) corrections=%d provisional=%d insufficient_history=%d "
+            "calc_failures=%d failed_batches=%d (%.1fs)",
+            tf, as_of.strftime("%Y-%m-%d %H:%M:%S%z"),
+            r.latest_candle.tz_convert(NPT).strftime("%Y-%m-%d %H:%M") if r.latest_candle is not None else "-",
+            r.candidates, r.pending, r.skipped, r.upserted, r.inserted, r.updated, r.unchanged, r.corrections,
+            r.provisional, r.insufficient, r.calc_failures, r.failed_batches,
+            time_module.monotonic() - started)
     return results
 
 
@@ -1547,6 +1611,11 @@ def run_cycle(timeframes: Sequence[str], as_of: Optional[datetime] = None,
 # ==========================================================================
 class LockLost(RuntimeError):
     """The advisory-lock connection died: another process may now run. Never swallowed by the stage retry logic."""
+
+
+class SessionAborted(RuntimeError):
+    """A sibling worker hit a fatal condition (lock lost / interrupt): this worker stops WITHOUT recording a failure,
+    so its slot stays pending and is resumed by the next run. Never swallowed by the stage retry logic."""
 
 
 def advisory_key(name: str) -> int:
@@ -1576,6 +1645,9 @@ class ProcessLock:
         self._pid: Any = None
         self._beat_at = 0.0
         self.held = False
+        # The lock lives on ONE dedicated connection, and a SQLAlchemy Connection must never be used by two threads
+        # at once. The scheduler thread AND both timeframe workers call heartbeat(); this guard serialises them.
+        self._guard = threading.RLock()
 
     def acquire(self) -> bool:
         conn = self._connect()
@@ -1614,23 +1686,25 @@ class ProcessLock:
 
     def heartbeat(self, force: bool = False) -> None:
         """Cheap liveness probe, at most every LOCK_HEARTBEAT_SECONDS. Raises LockLost when the lock is gone."""
-        if not self.held:
-            return
-        if not force and time_module.monotonic() - self._beat_at < LOCK_HEARTBEAT_SECONDS:
-            return
-        try:
-            pid = self._conn.execute(text("SELECT pg_backend_pid()")).scalar()
-        except Exception as exc:  # noqa: BLE001
-            self.held = False
-            raise LockLost(f"advisory-lock connection lost ({type(exc).__name__}); another run may have started") from exc
-        if pid != self._pid:
-            self.held = False
-            raise LockLost(f"advisory-lock backend changed ({self._pid} -> {pid}); the lock is no longer held")
-        self._beat_at = time_module.monotonic()
+        with self._guard:
+            if not self.held:
+                return
+            if not force and time_module.monotonic() - self._beat_at < LOCK_HEARTBEAT_SECONDS:
+                return
+            try:
+                pid = self._conn.execute(text("SELECT pg_backend_pid()")).scalar()
+            except Exception as exc:  # noqa: BLE001
+                self.held = False
+                raise LockLost(f"advisory-lock connection lost ({type(exc).__name__}); another run may have started") from exc
+            if pid != self._pid:
+                self.held = False
+                raise LockLost(f"advisory-lock backend changed ({self._pid} -> {pid}); the lock is no longer held")
+            self._beat_at = time_module.monotonic()
 
     def release(self) -> None:
-        conn, self._conn = self._conn, None
-        was_held, self.held = self.held, False
+        with self._guard:
+            conn, self._conn = self._conn, None
+            was_held, self.held = self.held, False
         if conn is None:
             return
         try:
@@ -1719,6 +1793,10 @@ class SessionState:
         self.path = Path(path) if path else None
         self.day = day
         self.stages: dict[str, dict[str, Any]] = {}
+        # Scheduler-level protection: the 15m and 1h workers mark their own slots concurrently. mark() (mutate +
+        # persist) and save() (serialise + atomic replace) must not interleave, or json.dumps could see a dict that
+        # changes size, or two writers could replace the file out of order.
+        self._lock = threading.RLock()
 
     @classmethod
     def load(cls, path: Optional[Path], day: date) -> "SessionState":
@@ -1757,15 +1835,20 @@ class SessionState:
 
     def mark(self, key: str, result: str, when: datetime, attempts: Optional[int] = None,
              retry_at: Optional[datetime] = None, **detail: Any) -> None:
-        entry: dict[str, Any] = {"result": result, "at": when.isoformat(),
-                                 "attempts": self.attempts(key) if attempts is None else attempts}
-        if retry_at is not None:
-            entry["retry_at"] = retry_at.isoformat()
-        entry.update({k: v for k, v in detail.items() if v is not None})
-        self.stages[key] = entry
-        self.save()
+        with self._lock:
+            entry: dict[str, Any] = {"result": result, "at": when.isoformat(),
+                                     "attempts": self.attempts(key) if attempts is None else attempts}
+            if retry_at is not None:
+                entry["retry_at"] = retry_at.isoformat()
+            entry.update({k: v for k, v in detail.items() if v is not None})
+            self.stages[key] = entry
+            self.save()
 
     def save(self) -> None:
+        with self._lock:
+            self._save_locked()
+
+    def _save_locked(self) -> None:
         if self.path is None:
             return
         try:
@@ -1796,18 +1879,39 @@ class RealClock:
     def sleep(self, seconds: float) -> None:
         time_module.sleep(max(seconds, 0))
 
+    # Concurrent workers share the one real wall clock: nothing to fork or join.
+    def fork(self) -> "RealClock":
+        return self
+
+    def join(self, branches: Sequence[Any]) -> None:
+        return None
+
 
 class SimulatedClock:
     """Virtual NPT time for tests and ``--simulate-clock``: sleeping advances it instantly."""
 
     def __init__(self, start: datetime) -> None:
         self._t = start.astimezone(NPT) if start.tzinfo else start.replace(tzinfo=NPT)
+        self._lock = threading.Lock()
 
     def now(self) -> datetime:
-        return self._t
+        with self._lock:
+            return self._t
 
     def sleep(self, seconds: float) -> None:
-        self._t += timedelta(seconds=max(seconds, 0))
+        with self._lock:
+            self._t += timedelta(seconds=max(seconds, 0))
+
+    # Virtual time has no wall clock to share. When two timeframe workers run "at the same time", each one gets its
+    # OWN branch of the virtual clock (so one worker's sleeping does not advance the other's time), and the parent
+    # clock continues from the later of the branches once all workers have finished: exactly what real concurrent
+    # execution looks like on a real clock, but deterministic.
+    def fork(self) -> "SimulatedClock":
+        return SimulatedClock(self.now())
+
+    def join(self, branches: Sequence[Any]) -> None:
+        with self._lock:
+            self._t = max([self._t, *(b.now() for b in branches)])
 
 
 @dataclass
@@ -1818,15 +1922,19 @@ class SessionStats:
     insufficient: int = 0
     calc_failures: int = 0
     failed_batches: int = 0
+    # Worker-level protection: both timeframe workers add their results here. ``+=`` on an attribute is a
+    # read-modify-write and is NOT atomic, so every update happens under this lock.
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add(self, results: Sequence[TimeframeResult]) -> None:
-        for r in results:
-            self.cycles += 1
-            self.pending += r.pending
-            self.written += r.upserted
-            self.insufficient += r.insufficient
-            self.calc_failures += r.calc_failures
-            self.failed_batches += r.failed_batches
+        with self._lock:
+            for r in results:
+                self.cycles += 1
+                self.pending += r.pending
+                self.written += r.upserted
+                self.insufficient += r.insufficient
+                self.calc_failures += r.calc_failures
+                self.failed_batches += r.failed_batches
 
 
 @dataclass
@@ -1854,12 +1962,16 @@ def gh_step_summary(lines: Sequence[str]) -> None:
 
 
 class SignalSession:
-    """ONE controlled daily session: init -> market-day confirmation -> 15m / 1h ticks (each only after its
-    candle COMPLETED) -> daily (after the close) -> wrap-up (+ verification) -> idle / exit.
+    """ONE controlled daily session: init -> 15m / 1h ticks (each only after its candle COMPLETED; the 15m and 1h tick
+    of a shared boundary run concurrently) -> market-day confirmation -> daily (after the close) -> wrap-up
+    (+ verification) -> idle / exit.
     Restart-safe: see the module docstring. There is NO pre-market / pre-session calculation."""
 
     def __init__(self, clock: Any = None, state_path: Optional[Path] = STATE_PATH, single_day: bool = False,
                  force: bool = False, settle: Optional[int] = None) -> None:
+        # Per-thread context of the timeframe workers (own clock branch, own readiness details). MUST exist before
+        # ``self.clock`` / ``self.last_ready`` are assigned: both are thread-aware properties.
+        self._tls = threading.local()
         self.clock = clock or RealClock()
         self.state_path = state_path
         self.single_day = single_day
@@ -1870,12 +1982,41 @@ class SignalSession:
         self.day = DayStatus.UNKNOWN
         self.verdict: Optional[str] = None
         self.verdict_detail = ""
-        self.last_ready: dict[str, Any] = {}
+        self.last_ready = {}
         self.lock: Optional[ProcessLock] = None      # set by run_engine; heartbeat keeps the DB lock honest
+        # ---- scheduler-level protection (see "Locking architecture" in the module docstring) -------------------
+        self._sched_lock = threading.Lock()          # guards _inflight (duplicate-slot prevention)
+        self._inflight: set[str] = set()             # slot keys that are executing right now
+        self._day_lock = threading.Lock()            # guards the market-day status (workers may both probe)
+        self._abort = threading.Event()              # set when a worker hit LockLost / an interrupt: siblings stop
+
+    # ---- thread-aware state ---------------------------------------------------------------------------------------
+    @property
+    def clock(self) -> Any:
+        """The session clock. Inside a timeframe worker this is that worker's own branch (see SimulatedClock.fork)."""
+        branch = getattr(self._tls, "clock", None)
+        return branch if branch is not None else self._clock
+
+    @clock.setter
+    def clock(self, value: Any) -> None:
+        self._clock = value
+
+    @property
+    def last_ready(self) -> dict[str, Any]:
+        """Readiness details of the slot THIS thread is executing (never shared between concurrent workers)."""
+        return self._tls.__dict__.setdefault("last_ready", {})
+
+    @last_ready.setter
+    def last_ready(self, value: dict[str, Any]) -> None:
+        self._tls.last_ready = value
 
     def _beat(self) -> None:
         if self.lock is not None:
-            self.lock.heartbeat()
+            self.lock.heartbeat()               # thread-safe: ProcessLock serialises use of its one connection
+
+    def _check_abort(self) -> None:
+        if self._abort.is_set():
+            raise SessionAborted("a sibling worker stopped the session (lock lost / interrupt)")
 
     # ---- hooks (overridden by unit tests; the defaults talk to PostgreSQL) ------------------------------------
     def health_check(self) -> None:
@@ -2011,6 +2152,7 @@ class SignalSession:
         counts: Optional[SlotCounts] = None
         polls = 0
         while True:
+            self._check_abort()
             polls += 1
             try:
                 counts = self.read_slot_counts(slot)
@@ -2060,9 +2202,10 @@ class SignalSession:
 
     # ---- market-day detection ---------------------------------------------------------------------------------
     def _set_day(self, status: DayStatus, why: str) -> None:
-        if status != self.day:
-            logger.info("SESSION market day: %s -> %s (%s)", self.day.value, status.value, why)
-            self.day = status
+        with self._day_lock:                 # two workers may probe at once; the status is written once, consistently
+            if status != self.day:
+                logger.info("SESSION market day: %s -> %s (%s)", self.day.value, status.value, why)
+                self.day = status
 
     def _probe_once(self, today: date) -> Probe:
         res = self.probe_market_day(today)
@@ -2114,6 +2257,7 @@ class SignalSession:
             if end is not None and self.clock.now() < end:
                 raise RuntimeError(f"{slot.key} started at {self.clock.now():%H:%M:%S} before its candle ends at {end:%H:%M}")
             ready = self._wait_candle_ready(slot)
+        self._check_abort()
         started = time_module.monotonic()
         results = self.process(slot.timeframes, self.clock.now(), stale_only=STALE_EVERY_TICK)
         self.stats.add(results)
@@ -2143,6 +2287,7 @@ class SignalSession:
         ready = self._wait_candle_ready(slot) if mode == "normal" else None
         if ready is not None and ready != Readiness.READY:
             raise RuntimeError(f"daily candle not ready ({ready.value}); will retry")
+        self._check_abort()
         started = time_module.monotonic()
         results = self.process(slot.timeframes, self.clock.now(), stale_only=STALE_EVERY_TICK)
         self.stats.add(results)
@@ -2242,6 +2387,19 @@ class SignalSession:
             raise RuntimeError(f"{failed} batch(es) rolled back (database unavailable); will retry")
 
     # ---- execution --------------------------------------------------------------------------------------------
+    def _claim(self, slot: Slot) -> bool:
+        """Scheduler-level duplicate guard: a slot that is executing right now, or already finished for the day,
+        cannot be started again (by a second thread, a re-entrant call or a stale plan)."""
+        with self._sched_lock:
+            if slot.key in self._inflight or self.state.is_final(slot.key):
+                return False
+            self._inflight.add(slot.key)
+            return True
+
+    def _unclaim(self, slot: Slot) -> None:
+        with self._sched_lock:
+            self._inflight.discard(slot.key)
+
     def _execute(self, slot: Slot, mode: str) -> None:
         now = self.clock.now()
         if mode == "coalesced":
@@ -2249,6 +2407,15 @@ class SignalSession:
             logger.info("RECOVERY %s coalesced into the newest %s tick (the watermark covers every candle since)",
                         slot.key, slot.timeframes[0])
             return
+        if not self._claim(slot):
+            logger.warning("DUPLICATE %s is already running or finished; second start ignored", slot.key)
+            return
+        try:
+            self._run_slot(slot, mode, now)
+        finally:
+            self._unclaim(slot)
+
+    def _run_slot(self, slot: Slot, mode: str, now: datetime) -> None:
         attempt = self.state.attempts(slot.key) + 1
         late = (now - slot.at).total_seconds()
         logger.info("STAGE START %s mode=%s attempt=%d due=%s late=%.0fs", slot.describe(), mode, attempt,
@@ -2258,7 +2425,7 @@ class SignalSession:
         t0 = time_module.monotonic()
         try:
             detail = getattr(self, f"_stage_{slot.stage}")(slot, mode)
-        except (KeyboardInterrupt, LockLost):
+        except (KeyboardInterrupt, LockLost, SessionAborted):
             raise
         except Exception as exc:  # noqa: BLE001 - one failed stage must not stop the session
             logger.exception("STAGE FAIL %s (attempt %d/%d)", slot.key, attempt, SLOT_MAX_ATTEMPTS)
@@ -2276,6 +2443,85 @@ class SignalSession:
         self.state.mark(slot.key, result, self.clock.now(), attempts=attempt, **detail)
         logger.info("STAGE OK    %s result=%s (%.1fs)", slot.key, result, time_module.monotonic() - t0)
 
+    def _run_batch(self, batch: Sequence[tuple[Slot, str]]) -> None:
+        """Execute one batch of :func:`plan_batches`. Coalesced slots are only ledger marks and run inline; two or
+        more real calculation slots (different timeframes) run CONCURRENTLY, a single slot runs inline."""
+        runnable = []
+        for slot, mode in batch:
+            if mode == "coalesced":
+                self._execute(slot, mode)
+            else:
+                runnable.append((slot, mode))
+        if len(runnable) <= 1 or len({sl.timeframes[0] for sl, _ in runnable}) <= 1:
+            for slot, mode in runnable:
+                self._execute(slot, mode)
+        else:
+            self._run_concurrently(runnable)
+
+    def _run_concurrently(self, entries: Sequence[tuple[Slot, str]]) -> None:
+        """One worker thread per timeframe; slots of the SAME timeframe stay sequential inside their worker.
+
+        * every worker owns its readiness wait, its processing cycle, its database sessions (``process_timeframe``
+          opens its own ``SessionLocal()`` per batch and closes it) and its clock branch: one timeframe waiting for
+          its candle never delays the other's readiness check;
+        * a failure of one worker is recorded in the ledger for ITS slot only (retried independently later) and
+          never cancels or corrupts the sibling;
+        * only a fatal condition (LockLost, interrupt) stops the sibling too, via ``_abort``; it is re-raised here
+          once every worker has finished, exactly like the sequential engine propagated it.
+        """
+        by_tf: dict[str, list[tuple[Slot, str]]] = {}
+        for slot, mode in entries:
+            by_tf.setdefault(slot.timeframes[0], []).append((slot, mode))
+        base = self.clock
+        branches = {tf: base.fork() if hasattr(base, "fork") else base for tf in by_tf}
+        logger.info("CONCURRENT start %s", ", ".join(f"{sl.key}[{mode}]" for sl, mode in entries))
+        outcomes: dict[str, Optional[BaseException]] = {}
+        pool = ThreadPoolExecutor(max_workers=len(by_tf), thread_name_prefix="signal-tf")
+        try:
+            futures = {pool.submit(self._worker, tf, items, branches[tf]): tf for tf, items in by_tf.items()}
+            waiting = set(futures)
+            while waiting:
+                done, waiting = wait(waiting, timeout=5.0, return_when=ALL_COMPLETED)
+                for fut in done:
+                    outcomes[futures[fut]] = fut.result()      # _worker never raises: it returns what went wrong
+                if waiting:
+                    self._beat()                               # keep the DB lock honest while workers are busy
+        except BaseException:
+            self._abort.set()                                  # interrupt / LockLost in the scheduler: stop workers
+            raise
+        finally:
+            pool.shutdown(wait=True)
+        if hasattr(base, "join"):
+            base.join(list(branches.values()))
+        fatal = [e for e in outcomes.values() if isinstance(e, (KeyboardInterrupt, LockLost))]
+        if fatal:
+            raise fatal[0]
+        unexpected = [e for e in outcomes.values() if e is not None and not isinstance(e, SessionAborted)]
+        if unexpected:
+            raise unexpected[0]
+        logger.info("CONCURRENT done  %s", ", ".join(sorted(by_tf)))
+
+    def _worker(self, timeframe: str, items: Sequence[tuple[Slot, str]], clock: Any) -> Optional[BaseException]:
+        """Body of one timeframe worker thread. Returns None, or the exception that ended it (never raises)."""
+        self._tls.clock = clock
+        self._tls.last_ready = {}
+        try:
+            for slot, mode in items:
+                self._check_abort()
+                self._execute(slot, mode)
+            return None
+        except (KeyboardInterrupt, LockLost) as exc:
+            self._abort.set()                                  # the sibling must not keep writing after a lost lock
+            return exc
+        except SessionAborted as exc:
+            return exc
+        except Exception as exc:  # noqa: BLE001 - reported to the scheduler; the sibling is left to finish
+            logger.exception("WORKER %s crashed unexpectedly", timeframe)
+            return exc
+        finally:
+            self._tls.clock = None
+            self._tls.last_ready = {}
+
     def _next_wake(self, slot: Slot) -> datetime:
         retry = self.state.retry_at(slot.key)
         return max(slot.at, retry) if retry else slot.at
@@ -2285,6 +2531,7 @@ class SignalSession:
         today = self.clock.now().date()
         self.state = SessionState.load(self.state_path, today)
         self.stats, self.day, self.verdict, self.verdict_detail = SessionStats(), DayStatus.UNKNOWN, None, ""
+        self._abort.clear()
         started = self.clock.now()
         logger.info("SESSION start: date=%s now=%s NPT (%s UTC) single_day=%s force=%s ledger=%d stage(s) known",
                     today, started.strftime("%H:%M:%S"), started.astimezone(timezone.utc).strftime("%H:%M:%S"),
@@ -2311,9 +2558,9 @@ class SignalSession:
             if not due:
                 self._sleep_until(min(self._next_wake(s) for s in pending), f"{pending[0].describe()}")
                 continue
-            for slot, mode in plan_due(due, now):
-                self._execute(slot, mode)
-                if self.day == DayStatus.NO_TRADING and slot.stage in ("confirm", "tick"):
+            for batch in plan_batches(plan_due(due, now)):
+                self._run_batch(batch)
+                if self.day == DayStatus.NO_TRADING and any(sl.stage in ("confirm", "tick") for sl, _ in batch):
                     break
             if self.day == DayStatus.NO_TRADING and self.state.get("confirm").get("result") == "no_trading":
                 logger.info("SESSION no candle dated %s at %s: no trading data today; nothing more to do. Next wake %s",
@@ -2559,7 +2806,7 @@ def diagnose() -> None:
     repo = IndicatorRepository()
     print("\nUPSERT target:", repo.conflict_cols or "NONE (fallback mode; see warning above)")
     print("Today is not a configured holiday / excluded weekday:", is_trading_day(now_npt().date()),
-          "(whether it traded is decided by candles at 11:05)")
+          f"(whether it traded is decided by candles at {NO_TRADE_DECISION:%H:%M})")
 
 
 # ==========================================================================
@@ -2715,11 +2962,11 @@ def run_tests() -> bool:
             slots = {x.key: x for x in sc.build_day_schedule(self.D)}
             hms = lambda k: slots[k].at.strftime("%H:%M:%S")
             self.assertEqual([hms(k) for k in ("init", "confirm", "daily", "wrapup", "idle")],
-                             ["10:25:00", "11:05:30", "15:05:20", "15:08:00", "15:35:00"])
+                             ["10:25:00", "11:20:30", "15:05:20", "15:08:00", "15:35:00"])
             self.assertNotIn("presession", slots)
             t15 = sorted(k for k in slots if k.startswith("tick:15m"))
-            self.assertEqual(len(t15), 17)
-            self.assertEqual((t15[0], t15[-1]), ("tick:15m:1100", "tick:15m:1500"))
+            self.assertEqual(len(t15), 16)
+            self.assertEqual((t15[0], t15[-1]), ("tick:15m:1115", "tick:15m:1500"))
             self.assertTrue(all(slots[k].at.second == 20 for k in t15))
             self.assertEqual(sorted(k for k in slots if k.startswith("tick:1h")),
                              ["tick:1h:1200", "tick:1h:1300", "tick:1h:1400", "tick:1h:1500"])
@@ -2738,8 +2985,8 @@ def run_tests() -> bool:
         def test_each_tick_targets_the_right_candle(self):
             slots = {x.key: x for x in sc.build_day_schedule(self.D)}
             hm = lambda k: slots[k].candle_start.strftime("%H:%M")
-            self.assertEqual(hm("tick:15m:1100"), "10:45")     # the first MARKET candle 10:45-11:00 (not pre-market)
-            self.assertEqual(hm("tick:15m:1115"), "11:00")
+            self.assertNotIn("tick:15m:1100", slots)           # the old 10:45-11:00 candle is NOT scheduled any more
+            self.assertEqual(hm("tick:15m:1115"), "11:00")     # the first candle of the new grid: 11:00-11:15
             self.assertEqual((hm("tick:15m:1500"), hm("tick:1h:1200"), hm("tick:1h:1500"), hm("daily")),
                              ("14:45", "11:00", "14:00", "11:00"))
 
@@ -2852,21 +3099,23 @@ def run_tests() -> bool:
             self.assertEqual(s.health, 1)
             ready_delay = sc.READY_POLL_SECONDS * (sc.READY_STABLE_POLLS - 1)         # stability polls before each tick runs
             exp15 = [(datetime(2026, 11, 26, h, m, 20, tzinfo=sc.NPT) + timedelta(seconds=ready_delay)).strftime("%H:%M:%S")
-                     for h in range(11, 15) for m in (0, 15, 30, 45)]
+                     for h in range(11, 15) for m in (0, 15, 30, 45)][1:]          # 11:15 ... 14:45 (no 11:00 tick)
             exp15.append((datetime(2026, 11, 26, 15, 0, 20, tzinfo=sc.NPT) + timedelta(seconds=ready_delay)).strftime("%H:%M:%S"))
-            self.assertEqual(len(s.times(("15m",))), 17)
+            self.assertEqual(len(s.times(("15m",))), 16)
             self.assertEqual(s.times(("15m",)), exp15)
             self.assertEqual(len(s.times(("1h",))), 4)
+            # the 1h tick runs CONCURRENTLY with the 15m tick of its boundary: same virtual instant, not 25 s later
+            self.assertEqual(s.times(("1h",)), [tick_time(h, 0) for h in (12, 13, 14, 15)])
             self.assertEqual(len(s.times(("1day", "1d"))), 1)
             self.assertTrue(s.times(("1day", "1d"))[0] >= "15:05:20")
-            # NOTHING runs before the first candle completes (11:00): no pre-market / pre-session calculation
-            self.assertGreaterEqual(s.calls[0][0], "11:00:20")
-            self.assertEqual(s.calls[0][1], ("15m",))
+            # NOTHING runs before the first candle (11:00-11:15) completes: no pre-market / pre-session calculation
+            self.assertGreaterEqual(min(c[0] for c in s.calls), "11:15:20")
+            self.assertEqual(min(s.calls)[1], ("15m",))
             self.assertEqual(s.calls[-1][1:], (tuple(sc.active_timeframes()), True))     # wrap-up: stale only
-            self.assertEqual(len(s.calls), 17 + 4 + 1 + 1)
+            self.assertEqual(len(s.calls), 16 + 4 + 1 + 1)
             self.assertTrue(all(c[2] for c in s.calls))                                   # corrections checked on EVERY run
             self.assertEqual(s.clock.now().strftime("%H:%M"), "15:08")                    # single-day exits, no idle wait
-            self.assertFalse(any(c[0] < "11:00:00" for c in s.calls))
+            self.assertFalse(any(c[0] < "11:15:00" for c in s.calls))
 
         def test_run_returns_exit_code_and_ledger_is_complete(self):
             s = self.session(10, 0)
@@ -2896,7 +3145,7 @@ def run_tests() -> bool:
         def test_lost_ledger_replays_cheaply_never_per_missed_tick(self):
             s = self.session(15, 20)
             self.assertEqual(s.run(), 0)
-            self.assertEqual(len(s.times(("15m",))), 1)       # 17 missed ticks -> one catch-up
+            self.assertEqual(len(s.times(("15m",))), 1)       # 16 missed ticks -> one catch-up
             self.assertEqual(len(s.times(("1h",))), 1)
             self.assertEqual(len(s.times(("1day", "1d"))), 1)
             self.assertEqual(len([c for c in s.calls if c[1] == tuple(sc.active_timeframes())]), 1)   # one wrap-up
@@ -2909,12 +3158,13 @@ def run_tests() -> bool:
             self.assertEqual(again.calls, [])                  # every stage already final
             self.assertEqual(again.health, 1)
 
-        def test_day_without_candles_ends_at_the_11_05_decision(self):
+        def test_day_without_candles_ends_at_the_11_20_decision(self):
             s = self.session(10, 0, )
             s.probe_result = sc.Probe.NO_TODAY
             self.assertEqual(s.run(), 0)
             self.assertEqual(s.calls, [])                               # no calculation at all on a day without candles
-            self.assertLess(s.clock.now(), datetime(2026, 11, 26, 11, 7, tzinfo=sc.NPT))
+            self.assertGreaterEqual(s.clock.now(), datetime(2026, 11, 26, 11, 20, 30, tzinfo=sc.NPT))   # AFTER the 11:15 candle
+            self.assertLess(s.clock.now(), datetime(2026, 11, 26, 11, 22, tzinfo=sc.NPT))
             self.assertEqual(json.loads(self.ledger.read_text())["stages"]["confirm"]["result"], "no_trading")
 
         def test_no_trading_outcome_is_rechecked_after_a_restart(self):
@@ -2924,7 +3174,7 @@ def run_tests() -> bool:
             later = self.session(13, 0)                        # floorsheet engine recovered: candles exist now
             self.assertEqual(later.run(), 0)
             self.assertEqual(later.times(("15m",))[:2], ["13:00:00", tick_time(13, 0)])   # ONE catch-up, then the live ticks
-            self.assertEqual(later.times(("1h",))[:2], ["13:00:00", tick_time(13, 0, 25)])   # stages run one after another
+            self.assertEqual(later.times(("1h",))[:2], ["13:00:00", tick_time(13, 0)])    # 1h runs CONCURRENTLY with 15m
 
         def test_unverifiable_market_day_is_not_declared_non_trading(self):
             s = self.session(10, 0)
@@ -2949,14 +3199,14 @@ def run_tests() -> bool:
             s = self.session(10, 0)
             s.ready_at = lambda now, slot: now >= slot.at + timedelta(seconds=35)
             s.run()
-            self.assertEqual(s.times(("15m",))[0], "11:01:00")   # first sight 11:00:55 + one stability poll
+            self.assertEqual(s.times(("15m",))[0], "11:16:00")   # first sight 11:15:55 + one stability poll
 
         def test_expected_candle_missing_times_out_and_still_processes(self):
             s = self.session(10, 0)
             s.ready_at = lambda now, slot: False
             s.run()
-            self.assertEqual(s.times(("15m",))[0], "11:01:50")  # 11:00:20 + 90 s timeout
-            self.assertEqual(len(s.times(("15m",))), 17)
+            self.assertEqual(s.times(("15m",))[0], "11:16:50")  # 11:15:20 + 90 s timeout
+            self.assertEqual(len(s.times(("15m",))), 16)
 
         def test_failed_stage_is_retried_then_succeeds(self):
             s = self.session(10, 0)
@@ -3282,9 +3532,9 @@ def run_tests() -> bool:
             self.assertEqual(len({(s, tf, st) for _, s, tf, st in events}), len(events))   # no candle written twice
             first = {(w.strftime("%H:%M:%S"), st.astimezone(sc.NPT).strftime("%H:%M"))
                      for w, s, tf, st in events if tf == "15m" and s == "AAA"}
-            self.assertTrue(any(w.startswith("11:00:") and st == "10:45" for w, st in first))   # 11:00 -> candle 10:45-11:00
-            self.assertTrue(any(w.startswith("11:15:") and st == "11:00" for w, st in first))
-            self.assertNotIn("10:30", {st for _, st in first})            # the 10:30 pre-open candle is never calculated
+            self.assertTrue(any(w.startswith("11:15:") and st == "11:00" for w, st in first))   # 11:15 -> candle 11:00-11:15
+            self.assertTrue(any(w.startswith("15:00:") and st == "14:45" for w, st in first))
+            self.assertFalse({"10:30", "10:45"} & {st for _, st in first})   # pre-open / legacy 10:45 never calculated
             _, code2, events2 = self.run_day()                           # lost ledger + rerun: pure no-op
             self.assertEqual((code2, events2), (0, []))
 
@@ -3324,6 +3574,34 @@ def run_tests() -> bool:
             self.assertEqual((r.pending, r.upserted), (1, 1))
             self.assertEqual(sc.process_timeframe("15m", as_of, stale_only=False).pending, 0)
 
+        def test_concurrent_15m_and_1h_cycles_write_only_their_own_rows(self):
+            """NOT executed in the authoring environment (needs TEST_DATABASE_URL): the 15m and 1h cycles of a shared
+            boundary run on two threads against a real PostgreSQL; each must commit its own rows, none may be lost."""
+            self.reset()
+            self.seed_market()
+            as_of = self.npt(self.TODAY, 15, 10)
+            out, errors = {}, []
+
+            def go(tf):
+                try:
+                    out[tf] = sc.run_cycle([tf], as_of, force=True)[0]
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+            threads = [threading.Thread(target=go, args=(tf,)) for tf in ("15m", "1h")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(120)
+            self.assertEqual(errors, [])
+            for tf in ("15m", "1h"):
+                self.assertEqual((out[tf].failed_batches, out[tf].calc_failures), (0, 0), tf)
+            rows = self.indicator_rows()
+            self.assertEqual(len(rows), 6)                                   # 3 symbols x (15m, 1h), no duplicates
+            for sym in ("AAA", "BBB", "CCC"):
+                self.assertEqual(rows[(sym, "15m")], self.npt(self.TODAY, 14, 45))
+                self.assertEqual(rows[(sym, "1h")], self.npt(self.TODAY, 14, 0))
+            self.assertEqual(sc.run_cycle(["15m", "1h"], as_of, force=True)[0].pending, 0)   # idempotent re-run
+
         def test_rollback(self):
             sc = self.sc
             repo = sc.IndicatorRepository(self.engine)
@@ -3347,11 +3625,12 @@ def run_tests() -> bool:
         def test_15m_table_matches_the_specification(self):
             sl = self.slots()
             exp = {}
-            t = datetime(2026, 11, 26, 11, 0, tzinfo=sc.NPT)
+            t = datetime(2026, 11, 26, 11, 15, tzinfo=sc.NPT)
             while t <= datetime(2026, 11, 26, 15, 0, tzinfo=sc.NPT):
                 exp[t.strftime("%H:%M")] = ((t - timedelta(minutes=15)).strftime("%H:%M"), t.strftime("%H:%M"))
                 t += timedelta(minutes=15)
-            self.assertEqual(len(exp), 17)
+            self.assertEqual(len(exp), 16)
+            self.assertEqual(sorted(exp)[0], "11:15")
             for calc, (start, end) in exp.items():
                 slot = sl[f"tick:15m:{calc.replace(':', '')}"]
                 self.assertEqual((slot.candle_start.strftime("%H:%M"), slot.candle_end().strftime("%H:%M")), (start, end))
@@ -3371,7 +3650,7 @@ def run_tests() -> bool:
             self.assertFalse(any(x.stage == "presession" for x in sl.values()))
             self.assertFalse(hasattr(sc, "PRESESSION_EXEC_TIME"))
             calc = [x for x in sl.values() if x.stage in ("tick", "daily")]
-            self.assertEqual(min(x.at for x in calc).strftime("%H:%M:%S"), "11:00:20")
+            self.assertEqual(min(x.at for x in calc).strftime("%H:%M:%S"), "11:15:20")
             for x in calc:
                 self.assertGreaterEqual(x.at, x.candle_end(), x.key)
             self.assertFalse(hasattr(sc.SignalSession, "_stage_presession"))
@@ -3386,8 +3665,8 @@ def run_tests() -> bool:
             self.assertLess(order.index("daily"), order.index("wrapup"))
 
         def test_calculation_before_candle_end_is_refused(self):
-            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 59, tzinfo=sc.NPT)), None, single_day=True)
-            slot = self.slots()["tick:15m:1100"]
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 11, 14, 59, tzinfo=sc.NPT)), None, single_day=True)
+            slot = self.slots()["tick:15m:1115"]
             with self.assertRaises(RuntimeError):
                 s_._stage_tick(slot, "normal")
             self.assertEqual(s_.calls, [])
@@ -3402,8 +3681,8 @@ def run_tests() -> bool:
             s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
             s_.run()
             ticks = [c for c in s_.calls if c[1] in (("15m",), ("1h",))]
-            self.assertEqual(len(ticks), 21)
-            self.assertEqual(len({c[0][:5] + str(c[1]) for c in ticks}), 21)       # one run per (minute, timeframe)
+            self.assertEqual(len(ticks), 20)                                       # 16 x 15m + 4 x 1h
+            self.assertEqual(len({c[0][:5] + str(c[1]) for c in ticks}), 20)       # one run per (minute, timeframe)
 
         def test_daily_not_ready_is_retried_and_never_calculated_from_a_partial_candle(self):
             s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
@@ -3434,14 +3713,14 @@ def run_tests() -> bool:
             s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
             s_.counts_fn = lambda now, slot: sc.SlotCounts(0 if now < slot.at + timedelta(seconds=40) else 120, 120, False)
             s_.run()
-            self.assertEqual(s_.times(("15m",))[0], "11:01:05")      # first sight 11:01:00 (+40s) + one stability poll
+            self.assertEqual(s_.times(("15m",))[0], "11:16:05")      # first sight 11:16:00 (+40s) + one stability poll
 
         def test_growing_count_waits_for_stability(self):
             s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
             seen = {"n": 0}
 
             def counts(now, slot):
-                if slot.key != "tick:15m:1100":
+                if slot.key != "tick:15m:1115":
                     return sc.SlotCounts(100, 100, False)
                 seen["n"] += 1
                 return sc.SlotCounts(min(40 + 20 * seen["n"], 100), 100, False)   # 60, 80, 100, 100 ...
@@ -3460,7 +3739,7 @@ def run_tests() -> bool:
             s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
             s_.counts_fn = lambda now, slot: sc.SlotCounts(0, 100, False)
             s_.run()
-            self.assertEqual(s_.times(("15m",))[0], "11:01:50")
+            self.assertEqual(s_.times(("15m",))[0], "11:16:50")
 
 
     class DataHandling(unittest.TestCase):
@@ -3474,13 +3753,15 @@ def run_tests() -> bool:
 
         def test_session_window_rejects_pre_open_and_post_close_candles(self):
             df = self.frame([("2026-11-26 10:30", 1, 1, "2026-11-26"), ("2026-11-26 10:45", 2, 1, "2026-11-26"),
-                             ("2026-11-26 14:45", 3, 1, "2026-11-26"), ("2026-11-26 15:00", 4, 1, "2026-11-26"),
-                             ("2026-11-26 15:15", 5, 1, "2026-11-26")])
+                             ("2026-11-26 11:00", 3, 1, "2026-11-26"), ("2026-11-26 14:45", 4, 1, "2026-11-26"),
+                             ("2026-11-26 15:00", 5, 1, "2026-11-26"), ("2026-11-26 15:15", 6, 1, "2026-11-26")])
             out = sc._clean_candles(df)
-            self.assertEqual(out.close.tolist(), [2.0, 3.0])
+            self.assertEqual(out.close.tolist(), [3.0, 4.0])             # new grid: 10:30 / 10:45 / post-close rejected
             self.assertEqual(len(sc.filter_completed_candles(df, "15m", ts("2026-11-26 16:00"))), 2)   # same rule on raw frames
+            with patch.object(sc, "SESSION_FIRST_CANDLE", time(10, 45)):   # legacy 10:45 candles kept as history only
+                self.assertEqual(sc._clean_candles(df).close.tolist(), [2.0, 3.0, 4.0])
             with patch.object(sc, "SESSION_FIRST_CANDLE", time(10, 30)):
-                self.assertEqual(sc._clean_candles(df).close.tolist(), [1.0, 2.0, 3.0])
+                self.assertEqual(sc._clean_candles(df).close.tolist(), [1.0, 2.0, 3.0, 4.0])
 
         def test_duplicate_timestamp_resolution_is_deterministic(self):
             rows = [("2026-11-26 11:00", 10, 1, "2026-11-26 05:00"), ("2026-11-26 11:00", 11, 1, "2026-11-26 06:00"),
@@ -3697,7 +3978,7 @@ def run_tests() -> bool:
                 sc._COLUMN_TYPE_CACHE[(sc.CANDLE_TABLE, "candle_start")] = typ
                 q = sc.session_window_sql(None)
                 self.assertIn(needle, q)
-                self.assertIn("TIME '10:45:00'", q)
+                self.assertIn("TIME '11:00:00'", q)
                 self.assertIn("< TIME '15:00:00'", q)
             self.assertIn("AT TIME ZONE 'UTC') AT TIME ZONE", q)                      # naive: read in NAIVE_TZ first
             sc._COLUMN_TYPE_CACHE.clear()
@@ -3728,11 +4009,498 @@ def run_tests() -> bool:
                 self.assertIn(key, line)
 
 
+    # ======================================================================================================
+    # New-grid schedule + concurrency suites (real threads, barriers and events; no timing-only assertions)
+    # ======================================================================================================
+    class NewGridSchedule(unittest.TestCase):
+        """The 11:00 candle grid: 16 x 15m + 4 x 1h calculations, the daily calculation after the close."""
+        D = date(2026, 11, 26)
+
+        def ticks(self, tf):
+            return [x for x in sc.build_day_schedule(self.D) if x.stage == "tick" and x.timeframes == (tf,)]
+
+        def test_exactly_16_quarter_hour_calculations_from_11_15_to_15_00(self):
+            slots = self.ticks("15m")
+            self.assertEqual(len(slots), 16)
+            expected = [f"{m // 60}:{m % 60:02d}" for m in range(11 * 60 + 15, 15 * 60 + 1, 15)]
+            self.assertEqual([x.at.strftime("%-H:%M") if os.name != "nt" else x.at.strftime("%#H:%M") for x in slots],
+                             expected)
+            self.assertEqual(slots[0].at.strftime("%H:%M:%S"), "11:15:20")          # first calculation
+            self.assertEqual((slots[0].candle_start.strftime("%H:%M"), slots[0].candle_end().strftime("%H:%M")),
+                             ("11:00", "11:15"))                                      # ... processes 11:00-11:15
+            self.assertEqual((slots[-1].candle_start.strftime("%H:%M"), slots[-1].candle_end().strftime("%H:%M")),
+                             ("14:45", "15:00"))                                      # last candle 2:45-3:00
+
+        def test_the_candles_tile_the_session_exactly_and_10_45_is_never_scheduled(self):
+            slots = self.ticks("15m")
+            for earlier, later in zip(slots, slots[1:]):
+                self.assertEqual(earlier.candle_end(), later.candle_start)            # contiguous, no gap / overlap
+            self.assertEqual(slots[0].candle_start, sc.at(self.D, time(11, 0)))
+            self.assertEqual(slots[-1].candle_end(), sc.at(self.D, time(15, 0)))
+            every = sc.build_day_schedule(self.D)
+            self.assertFalse(any(x.candle_start is not None and x.candle_start.time() == time(10, 45) for x in every))
+            self.assertFalse(any(x.candle_start is not None and x.candle_start < sc.at(self.D, time(11, 0))
+                                 for x in every if x.stage == "tick"))
+            self.assertNotIn("tick:15m:1100", {x.key for x in every})
+
+        def test_exactly_4_hourly_calculations_at_12_13_14_15(self):
+            slots = self.ticks("1h")
+            self.assertEqual(len(slots), 4)
+            self.assertEqual([(x.at.strftime("%H:%M"), x.candle_start.strftime("%H:%M"), x.candle_end().strftime("%H:%M"))
+                              for x in slots],
+                             [("12:00", "11:00", "12:00"), ("13:00", "12:00", "13:00"),
+                              ("14:00", "13:00", "14:00"), ("15:00", "14:00", "15:00")])
+
+        def test_every_hourly_boundary_is_also_a_quarter_hour_boundary_scheduled_at_the_same_instant(self):
+            slots = {x.key: x for x in sc.build_day_schedule(self.D)}
+            for hh in ("1200", "1300", "1400", "1500"):
+                self.assertEqual(slots[f"tick:15m:{hh}"].at, slots[f"tick:1h:{hh}"].at)
+            shared = {x.at for x in self.ticks("1h")} & {x.at for x in self.ticks("15m")}
+            self.assertEqual(len(shared), 4)
+
+        def test_daily_is_scheduled_after_the_close_and_once(self):
+            daily = [x for x in sc.build_day_schedule(self.D) if x.stage == "daily"]
+            self.assertEqual(len(daily), 1)
+            self.assertGreaterEqual(daily[0].at, sc.at(self.D, time(15, 5)))
+            self.assertGreater(daily[0].at, sc.at(self.D, sc.CLOSE_TIME))
+            self.assertEqual(daily[0].timeframes, tuple(sc.DAILY_JOB_TIMEFRAMES))      # the daily alias list, never both here
+
+        def test_confirm_decision_comes_after_the_first_candle_has_been_written(self):
+            slots = {x.key: x for x in sc.build_day_schedule(self.D)}
+            self.assertGreater(slots["confirm"].at, slots["tick:15m:1115"].at)
+            self.assertGreater(slots["confirm"].at, sc.at(self.D, time(11, 15)))
+
+        def test_timezone_is_asia_kathmandu(self):
+            for x in sc.build_day_schedule(self.D):
+                self.assertEqual(str(x.at.tzinfo), "Asia/Kathmandu")
+                self.assertEqual(x.at.utcoffset(), timedelta(hours=5, minutes=45))
+            first = self.ticks("15m")[0].at.astimezone(timezone.utc)
+            self.assertEqual(first.strftime("%H:%M:%S"), "05:30:20")                    # 11:15:20 NPT == 05:30:20 UTC
+
+        def test_schedule_does_not_depend_on_the_session_window_setting(self):
+            base = [(x.key, x.at) for x in sc.build_day_schedule(self.D)]
+            with patch.object(sc, "SESSION_FIRST_CANDLE", time(10, 45)):                # legacy history window
+                self.assertEqual([(x.key, x.at) for x in sc.build_day_schedule(self.D)], base)
+
+        def test_plan_batches_groups_the_shared_boundary_and_keeps_barriers(self):
+            slots = {x.key: x for x in sc.build_day_schedule(self.D)}
+            at_12 = [slots["tick:15m:1200"], slots["tick:1h:1200"]]
+            batches = sc.plan_batches(sc.plan_due(at_12, sc.at(self.D, time(12, 0), 25)))
+            self.assertEqual([[s.key for s, _ in b] for b in batches], [["tick:15m:1200", "tick:1h:1200"]])
+            tail = [slots["tick:15m:1500"], slots["tick:1h:1500"], slots["daily"], slots["wrapup"]]
+            batches = sc.plan_batches(sc.plan_due(tail, sc.at(self.D, time(15, 9))))
+            self.assertEqual([[s.key for s, _ in b] for b in batches],
+                             [["tick:15m:1500", "tick:1h:1500"], ["daily"], ["wrapup"]])   # daily / wrap-up never overlap
+            lone = sc.plan_batches(sc.plan_due([slots["tick:15m:1215"]], sc.at(self.D, time(12, 15), 25)))
+            self.assertEqual(len(lone), 1)
+            self.assertEqual(len(lone[0]), 1)
+
+
+    class Hooked(FakeSession):
+        """FakeSession whose process() runs on REAL worker threads and is steered by events / barriers."""
+
+        def __init__(self, clock, **kw):
+            super().__init__(clock, None, **kw)
+            self.events = []                      # (phase, timeframe, thread ident, clock object, ok)
+            self._ev = threading.Lock()
+            self.barrier = None                   # both timeframes must be inside process() at the same time
+            self.raise_for = {}                   # timeframe -> exception to raise
+            self.gate = {}                        # timeframe -> Event to wait for before finishing
+            self.entered = {tf: threading.Event() for tf in ("15m", "1h", "1day", "1d")}
+            self.ended = {tf: threading.Event() for tf in ("15m", "1h", "1day", "1d")}
+
+        def process(self, timeframes, as_of, stale_only=False):
+            tf = timeframes[0]
+            with self._ev:
+                self.events.append(("start", tf, threading.get_ident(), self.clock, True))
+            self.entered[tf].set()
+            ok = False
+            try:
+                if self.barrier is not None:
+                    self.barrier.wait(timeout=5)  # raises BrokenBarrierError if the jobs are NOT truly concurrent
+                gate = self.gate.get(tf)
+                if gate is not None and not gate.wait(timeout=5):
+                    raise RuntimeError("gate timeout")
+                exc = self.raise_for.get(tf)
+                if exc is not None:
+                    raise exc
+                out = super().process(timeframes, as_of, stale_only)
+                ok = True
+                return out
+            finally:
+                with self._ev:
+                    self.events.append(("end", tf, threading.get_ident(), self.clock, ok))
+                self.ended[tf].set()
+
+        def phases(self, kind):
+            return [i for i, e in enumerate(self.events) if e[0] == kind]
+
+
+    class ConcurrencyTests(unittest.TestCase):
+        D = date(2026, 11, 26)
+
+        def boundary(self, hour=12, **kw):
+            s_ = Hooked(sc.SimulatedClock(datetime(2026, 11, 26, hour, 0, 20, tzinfo=sc.NPT)), **kw)
+            s_.day = sc.DayStatus.TRADING
+            slots = {x.key: x for x in sc.build_day_schedule(self.D)}
+            return s_, slots[f"tick:15m:{hour}00"], slots[f"tick:1h:{hour}00"]
+
+        # ---- the two jobs really overlap -----------------------------------------------------------------
+        def test_15m_and_1h_start_independently_overlap_and_both_finish(self):
+            s_, a, b = self.boundary()
+            s_.barrier = threading.Barrier(2, timeout=5)      # sequential execution would break this barrier
+            s_._run_batch([(a, "normal"), (b, "normal")])
+            self.assertEqual(s_.state.get(a.key)["result"], "ok")
+            self.assertEqual(s_.state.get(b.key)["result"], "ok")
+            starts, ends = s_.phases("start"), s_.phases("end")
+            self.assertEqual((len(starts), len(ends)), (2, 2))
+            self.assertLess(max(starts), min(ends))           # BOTH had started before EITHER finished
+            idents = {e[1]: e[2] for e in s_.events if e[0] == "start"}
+            self.assertNotEqual(idents["15m"], idents["1h"])                  # two worker threads
+            self.assertNotIn(threading.get_ident(), idents.values())          # neither is the scheduler thread
+            self.assertTrue(all(e[4] for e in s_.events if e[0] == "end"))
+            self.assertEqual((s_.stats.cycles, s_.stats.written), (2, 2))     # statistics aggregated, none lost
+            self.assertEqual(s_._inflight, set())
+
+        def test_each_worker_has_its_own_clock_branch_and_readiness_context(self):
+            s_, a, b = self.boundary()
+            base = s_.clock
+            s_._run_batch([(a, "normal"), (b, "normal")])
+            clocks = {e[1]: e[3] for e in s_.events if e[0] == "start"}
+            self.assertIsNot(clocks["15m"], clocks["1h"])
+            self.assertIsNot(clocks["15m"], base)
+            self.assertIs(s_.clock, base)                                      # the scheduler thread keeps the base clock
+            self.assertEqual(s_.last_ready, {})                                # worker readiness never leaks out
+            # two workers each waited 5 s for a stable count IN PARALLEL: the session moved on by 5 s, not 10 s
+            self.assertEqual(s_.clock.now().strftime("%H:%M:%S"), "12:00:25")
+
+        def test_one_timeframes_readiness_wait_does_not_block_the_other(self):
+            s_, a, b = self.boundary()
+            s_.counts_fn = lambda now, slot: (sc.SlotCounts(0, 100, False) if slot.timeframes == ("15m",)
+                                              else sc.SlotCounts(100, 100, False))
+            s_._run_batch([(a, "normal"), (b, "normal")])
+            self.assertEqual(s_.times(("1h",)), ["12:00:25"])                 # ready at once, not behind the 15m wait
+            self.assertEqual(s_.times(("15m",)), ["12:01:50"])                # 12:00:20 + 90 s SIGNAL_READY_TIMEOUT
+            self.assertEqual(s_.state.get(a.key)["result"], "ok")
+            self.assertEqual(s_.state.get(b.key)["result"], "ok")
+
+        # ---- failure isolation + independent retry --------------------------------------------------------
+        def test_15m_failure_does_not_stop_1h_and_is_retried_alone(self):
+            s_, a, b = self.boundary()
+            s_.raise_for["15m"] = RuntimeError("15m boom")
+            s_.gate["1h"] = s_.ended["15m"]                                    # 1h only finishes AFTER 15m has failed
+            s_._run_batch([(a, "normal"), (b, "normal")])                      # must not raise
+            self.assertEqual(s_.state.get(b.key)["result"], "ok")
+            fail = s_.state.get(a.key)
+            self.assertEqual((fail["result"], fail["attempts"]), ("failed", 1))
+            self.assertIn("retry_at", fail)
+            s_.raise_for.clear()
+            s_.clock.sleep(sc.SLOT_RETRY_DELAY_SECONDS)
+            s_._execute(a, "normal")                                           # the 15m retry runs alone
+            self.assertEqual((s_.state.get(a.key)["result"], s_.state.get(a.key)["attempts"]), ("ok", 2))
+            self.assertEqual(s_.state.get(b.key)["attempts"], 1)               # 1h was NOT re-run
+            self.assertEqual(len([e for e in s_.events if e[:2] == ("start", "1h")]), 1)
+
+        def test_1h_failure_does_not_stop_15m_and_is_retried_alone(self):
+            s_, a, b = self.boundary()
+            s_.raise_for["1h"] = RuntimeError("1h boom")
+            s_.gate["15m"] = s_.ended["1h"]
+            s_._run_batch([(a, "normal"), (b, "normal")])
+            self.assertEqual(s_.state.get(a.key)["result"], "ok")
+            self.assertEqual((s_.state.get(b.key)["result"], s_.state.get(b.key)["attempts"]), ("failed", 1))
+            s_.raise_for.clear()
+            s_.clock.sleep(sc.SLOT_RETRY_DELAY_SECONDS)
+            s_._execute(b, "normal")
+            self.assertEqual((s_.state.get(b.key)["result"], s_.state.get(b.key)["attempts"]), ("ok", 2))
+            self.assertEqual(s_.state.get(a.key)["attempts"], 1)
+
+        def test_lost_lock_in_one_worker_is_raised_after_the_sibling_finished_cleanly(self):
+            s_, a, b = self.boundary()
+            s_.raise_for["15m"] = sc.LockLost("simulated")
+            s_.gate["15m"] = s_.entered["1h"]                                  # 1h is already past its abort check ...
+            s_.gate["1h"] = s_.ended["15m"]                                    # ... and finishes AFTER the 15m LockLost
+            with self.assertRaises(sc.LockLost):
+                s_._run_batch([(a, "normal"), (b, "normal")])
+            self.assertEqual(s_.state.get(b.key)["result"], "ok")              # sibling's finished work is recorded
+            self.assertFalse(s_.state.is_final(a.key))                         # the interrupted slot is resumed later
+            self.assertNotIn("failed", {v.get("result") for v in s_.state.stages.values()})
+            self.assertTrue(s_._abort.is_set())
+            self.assertEqual(s_._inflight, set())
+
+        def test_a_sibling_that_has_not_started_is_stopped_without_recording_a_failure(self):
+            s_, a, b = self.boundary()
+            s_._abort.set()                                                    # what a LockLost in the other worker does
+            with self.assertRaises(sc.SessionAborted):
+                s_._execute(b, "normal")                                       # aborted at once: nothing is processed
+            self.assertEqual(s_.calls, [])
+            self.assertEqual(s_.state.stages, {})                              # no "failed" entry: it is simply resumed later
+            self.assertEqual(s_._inflight, set())
+
+        # ---- duplicate prevention --------------------------------------------------------------------------
+        def test_the_same_slot_cannot_run_twice(self):
+            s_, a, _ = self.boundary()
+            release = threading.Event()
+            s_.gate["15m"] = release
+            first = threading.Thread(target=s_._execute, args=(a, "normal"))
+            first.start()
+            self.assertTrue(s_.entered["15m"].wait(5))
+            s_._execute(a, "normal")                                           # in flight: ignored, returns at once
+            release.set()
+            first.join(5)
+            self.assertFalse(first.is_alive())
+            s_._execute(a, "normal")                                           # finished: ignored as well
+            self.assertEqual(len([e for e in s_.events if e[:2] == ("start", "15m")]), 1)
+            self.assertEqual(s_.state.get(a.key)["result"], "ok")
+
+        # ---- database session ownership ---------------------------------------------------------------------
+        def test_workers_use_independent_sessions_and_never_share_one(self):
+            registry, lock = [], threading.Lock()
+
+            class Tracked:
+                def __init__(self):
+                    self.users, self.closed = set(), False
+                    with lock:
+                        registry.append(self)
+
+                def touch(self):
+                    self.users.add(threading.get_ident())
+
+                def execute(self, *a, **k):
+                    self.touch()
+                    return type("R", (), {"scalar": lambda _s: datetime.now(timezone.utc)})()
+
+                def commit(self):
+                    self.touch()
+
+                def rollback(self):
+                    self.touch()
+
+                def close(self):
+                    self.closed = True
+
+                def __enter__(self):
+                    self.touch()
+                    return self
+
+                def __exit__(self, *exc):
+                    self.close()
+
+            both_inside = threading.Barrier(2, timeout=5)
+            as_of = ts("2026-11-27 15:10")
+            latest = {"A": ts("2026-11-27 14:45").tz_convert("UTC"), "B": ts("2026-11-27 14:45").tz_convert("UTC")}
+            repo = MagicMock()
+
+            def upsert(session, records):
+                session.touch()
+                return len(records)
+            repo.upsert.side_effect = upsert
+
+            def candles(session, symbols, timeframe, lookback, as_of_):
+                session.touch()
+                both_inside.wait()                    # BOTH timeframes read at the same time, each on its own session
+                return {s: sc._make_candles([100.0] * 40, [10] * 40, timeframe).assign(stock_symbol=s) for s in symbols}
+            results = {}
+
+            def go(tf):
+                results[tf] = sc.run_cycle([tf], as_of, force=True)[0]
+            with patch.object(sc, "SessionLocal", Tracked), patch.object(sc, "get_repo", return_value=repo), \
+                 patch.object(sc, "find_latest_completed", return_value=latest), \
+                 patch.object(sc, "get_processed_candles", return_value={}), \
+                 patch.object(sc, "get_candles_batch", side_effect=candles), \
+                 patch.object(sc, "filter_completed_candles", side_effect=lambda c, *a: c):
+                threads = [threading.Thread(target=go, args=(tf,)) for tf in ("15m", "1h")]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(15)
+            self.assertEqual({tf: (r.upserted, r.failed_batches, r.calc_failures) for tf, r in results.items()},
+                             {"15m": (2, 0, 0), "1h": (2, 0, 0)})
+            self.assertGreaterEqual(len(registry), 4)                          # scan + batch session per timeframe
+            self.assertTrue(all(len(x.users) == 1 for x in registry))          # no session touched by two threads
+            self.assertTrue(all(x.closed for x in registry))                   # every session closed (no leaks)
+
+        # ---- thread-level locks -----------------------------------------------------------------------------
+        def test_different_timeframes_are_not_serialised_but_the_same_timeframe_is(self):
+            overlap = threading.Barrier(2, timeout=5)
+            seen = {"now": 0, "max": 0}
+            guard = threading.Lock()
+
+            def fake(tf, as_of, recompute=False, stale_only=False):
+                with guard:
+                    seen["now"] += 1
+                    seen["max"] = max(seen["max"], seen["now"])
+                try:
+                    if tf in ("15m", "1h") and fake.rendezvous:
+                        overlap.wait()                 # only passes when 15m and 1h are inside AT THE SAME TIME
+                    else:
+                        time_module.sleep(0.02)
+                finally:
+                    with guard:
+                        seen["now"] -= 1
+                return sc.TimeframeResult(tf)
+            out, errors = {}, []
+
+            def go(key, tfs):
+                try:
+                    out[key] = sc.run_cycle(tfs, ts("2026-11-27 12:00"), force=True)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+            with patch.object(sc, "process_timeframe", side_effect=fake):
+                fake.rendezvous = True                                          # (1) 15m || 1h must overlap
+                t1 = threading.Thread(target=go, args=("a", ["15m"]))
+                t2 = threading.Thread(target=go, args=("b", ["1h"]))
+                for t in (t1, t2):
+                    t.start()
+                for t in (t1, t2):
+                    t.join(10)
+                self.assertEqual(errors, [])
+                self.assertEqual([r.failed_batches for r in out["a"] + out["b"]], [0, 0])
+                self.assertEqual(seen["max"], 2)
+                fake.rendezvous = False                                         # (2) the SAME timeframe never overlaps
+                seen["max"] = 0
+                threads = [threading.Thread(target=go, args=(f"x{i}", ["15m"])) for i in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(10)
+                self.assertEqual(seen["max"], 1)
+                seen["max"] = 0                                                  # (3) 1day and 1d are ONE logical series
+                threads = [threading.Thread(target=go, args=(f"d{i}", [tf])) for i, tf in enumerate(("1day", "1d", "1day", "1d"))]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(10)
+                self.assertEqual(seen["max"], 1)
+
+        def test_registry_lock_is_never_held_while_processing(self):
+            held_during = []
+
+            def fake(tf, as_of, recompute=False, stale_only=False):
+                held_during.append(sc._RUN_LOCK.locked())
+                return sc.TimeframeResult(tf)
+            with patch.object(sc, "process_timeframe", side_effect=fake):
+                sc.run_cycle(["15m", "1h"], ts("2026-11-27 12:00"), force=True)
+            self.assertEqual(held_during, [False, False])
+
+        def test_statistics_and_ledger_survive_concurrent_writers(self):
+            stats = sc.SessionStats()
+            errors = []
+
+            def hammer_stats():
+                try:
+                    for _ in range(2000):
+                        stats.add([sc.TimeframeResult("15m", pending=1, upserted=2, calc_failures=1, insufficient=3)])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "state.json"
+                state = sc.SessionState(path, self.D)
+
+                def hammer_ledger(n):
+                    try:
+                        for i in range(20):
+                            state.mark(f"tick:{n}:{i}", "ok", datetime(2026, 11, 26, 12, 0, tzinfo=sc.NPT), attempts=1)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(exc)
+                threads = [threading.Thread(target=hammer_stats) for _ in range(8)] + \
+                         [threading.Thread(target=hammer_ledger, args=(n,)) for n in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(30)
+                self.assertEqual(errors, [])
+                self.assertEqual((stats.cycles, stats.pending, stats.written, stats.calc_failures, stats.insufficient),
+                                 (16000, 16000, 32000, 16000, 48000))
+                self.assertEqual(len(json.loads(path.read_text())["stages"]), 160)   # valid JSON, nothing lost
+                self.assertEqual([p.name for p in path.parent.iterdir()], ["state.json"])   # no temp-file leftovers
+
+        def test_lock_heartbeat_is_safe_from_several_threads(self):
+            srv, errors = FakePg(), []
+            with patch.object(sc, "text", lambda q: q):
+                lock = sc.ProcessLock("t", srv.connect)
+                self.assertTrue(lock.acquire())
+
+                def beat():
+                    try:
+                        for _ in range(50):
+                            lock.heartbeat(force=True)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(exc)
+                threads = [threading.Thread(target=beat) for _ in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(10)
+                self.assertEqual(errors, [])
+                self.assertTrue(lock.held)
+                lock.release()
+                self.assertEqual(srv.owner, {})
+
+        def test_no_lock_flag_still_means_no_process_lock(self):
+            self.assertIsNone(sc.acquire_run_lock(False))
+
+        def test_simulated_clock_branches_are_independent_and_rejoin_at_the_latest(self):
+            clock = sc.SimulatedClock(datetime(2026, 11, 26, 12, 0, 0, tzinfo=sc.NPT))
+            a, b = clock.fork(), clock.fork()
+            a.sleep(30)
+            b.sleep(10)
+            self.assertEqual(clock.now().strftime("%H:%M:%S"), "12:00:00")
+            clock.join([a, b])
+            self.assertEqual(clock.now().strftime("%H:%M:%S"), "12:00:30")
+            real = sc.RealClock()
+            self.assertIs(real.fork(), real)
+
+        # ---- the whole day through the real scheduler path ---------------------------------------------------
+        def test_full_day_every_shared_boundary_runs_both_jobs_at_the_same_time(self):
+            class Boundary(FakeSession):
+                def __init__(self, *a, **k):
+                    super().__init__(*a, **k)
+                    self.barriers = {k: threading.Barrier(2, timeout=5) for k in ("12:00", "13:00", "14:00", "15:00")}
+
+                def process(self, timeframes, as_of, stale_only=False):
+                    if tuple(timeframes) in (("15m",), ("1h",)):
+                        barrier = self.barriers.get(self.clock.now().strftime("%H:%M"))
+                        if barrier is not None:
+                            barrier.wait()             # BrokenBarrierError (= failed slot) unless truly concurrent
+                    return super().process(timeframes, as_of, stale_only)
+            s_ = Boundary(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            self.assertEqual(s_.run(), 0)
+            self.assertEqual(len(s_.times(("15m",))), 16)
+            self.assertEqual(len(s_.times(("1h",))), 4)
+            self.assertTrue(all(not b.broken and b.n_waiting == 0 for b in s_.barriers.values()))
+            for key, entry in s_.state.stages.items():
+                if key.startswith("tick:1h"):
+                    self.assertEqual((entry["result"], entry["attempts"]), ("ok", 1), key)
+
+        def test_catch_up_with_both_timeframes_due_runs_them_concurrently_and_coalesces_the_rest(self):
+            class CatchUp(FakeSession):
+                def __init__(self, *a, **k):
+                    super().__init__(*a, **k)
+                    self.barriers = {m: threading.Barrier(2, timeout=5) for m in ("13:10", "14:00", "15:00")}
+
+                def process(self, timeframes, as_of, stale_only=False):
+                    if tuple(timeframes) in (("15m",), ("1h",)):
+                        barrier = self.barriers.get(self.clock.now().strftime("%H:%M"))
+                        if barrier is not None:
+                            barrier.wait()
+                    return super().process(timeframes, as_of, stale_only)
+            s_ = CatchUp(sc.SimulatedClock(datetime(2026, 11, 26, 13, 10, tzinfo=sc.NPT)), None, single_day=True)
+            self.assertEqual(s_.run(), 0)
+            # 13:10: ONE catch-up per timeframe, both at the same instant (the 15m 13:00 grid tick + the 1h 13:00 tick)
+            self.assertEqual((s_.times(("15m",))[0], s_.times(("1h",))[0]), ("13:10:00", "13:10:00"))
+            self.assertEqual((len(s_.times(("15m",))), len(s_.times(("1h",)))), (1 + 8, 1 + 2))
+            self.assertTrue(all(not b.broken and b.n_waiting == 0 for b in s_.barriers.values()))
+            ledger = {k: v["result"] for k, v in s_.state.stages.items() if k.startswith("tick:")}
+            self.assertEqual(ledger["tick:15m:1245"], "coalesced")             # missed slots coalesced, never lost
+            self.assertEqual(ledger["tick:15m:1300"], "caught_up")
+            self.assertNotIn("failed", ledger.values())
+
+
     loader = unittest.TestLoader()
     suite = unittest.TestSuite(
         loader.loadTestsFromTestCase(case)
         for case in (Maths, Cleaning, Schedule, ScheduleTable, ReadinessTests, DataHandling, WarmUp, LockTests,
-                     TimeframeAndSql, SessionLifecycle, Processing, Postgres))
+                     TimeframeAndSql, NewGridSchedule, ConcurrencyTests, SessionLifecycle, Processing, Postgres))
     logging.disable(logging.CRITICAL)
     try:
         return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
@@ -3791,7 +4559,7 @@ SELECT timeframe, COUNT(*), MAX(candle_start) FROM market_candles WHERE timefram
 -- 12. Candles outside the market session window (excluded by the engine; informational)
 SELECT timeframe, COUNT(*) FROM market_candles
 WHERE timeframe IN ('15m', '1h')
-  AND (CAST(candle_start AT TIME ZONE 'Asia/Kathmandu' AS time) < TIME '10:45' OR
+  AND (CAST(candle_start AT TIME ZONE 'Asia/Kathmandu' AS time) < TIME '11:00' OR
        CAST(candle_start AT TIME ZONE 'Asia/Kathmandu' AS time) >= TIME '15:00')   -- timestamptz columns only
 GROUP BY 1;
 -- 13. Duplicate-candle ordering needs created_at/updated_at; confirm both exist
