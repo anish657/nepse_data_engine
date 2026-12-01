@@ -89,6 +89,31 @@ jobs:
           echo "RUN_STARTED_AT=${started}" >> "$GITHUB_ENV"
           echo "event: ${GITHUB_EVENT_NAME} (cron: ${RUN_SCHEDULE_CRON:--}) | now UTC $(date -u '+%H:%M:%S') | NPT $(TZ=Asia/Kathmandu date '+%H:%M:%S')"
 
+      # The engine holds a PostgreSQL ADVISORY LOCK for the whole session (stops two processes running at once).
+      # That only works on a direct / session-mode connection. On a transaction-mode pooler the engine would refuse
+      # to start, so test it here and fall back to --no-lock (the `concurrency:` group above still serialises runs).
+      - name: Check PostgreSQL advisory-lock support
+        run: |
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0, "signal_calculator")
+          import Signal_calculator as sc
+          from common.db import engine
+          flag = ""
+          lock = sc.ProcessLock("preflight_" + sc.LOCK_NAME)
+          try:
+              lock.acquire()
+              print("Advisory lock is exclusive on this DATABASE_URL: engine will use it.")
+          except RuntimeError as exc:
+              print("::warning::Advisory lock unusable on this DATABASE_URL (pooler?). Running with --no-lock:", exc)
+              flag = "--no-lock"
+          finally:
+              lock.release()
+              engine.dispose()
+          with open(os.environ["GITHUB_ENV"], "a") as fh:
+              fh.write(f"SIGNAL_LOCK_FLAG={flag}\n")
+          PY
+
       # Stage ledger only (which stages already ran today). PostgreSQL is the source of truth, so a cache miss
       # merely replays stages cheaply; it can never cause wrong or duplicate data.
       - name: Restore session ledger
@@ -102,7 +127,10 @@ jobs:
         env:
           RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
           # SIGNAL_HOLIDAYS: "2026-12-25"      # optional explicit skip list; otherwise candles decide
-        run: python signal_calculator/Signal_calculator.py --run --single-day
+        shell: bash          # bash -eo pipefail: the engine's exit code survives the pipe to tee
+        run: |
+          mkdir -p logs
+          python signal_calculator/Signal_calculator.py --run --single-day ${SIGNAL_LOCK_FLAG} 2>&1 | tee logs/signal_session.log
 
       - name: Save session ledger
         if: always()
@@ -110,6 +138,16 @@ jobs:
         with:
           path: signal_calculator/cache/signal_session_state.json
           key: signal-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Keep the session log for failed / cancelled runs too (grep "EXEC", "READY", "WRAPUP", "LOCK").
+      - name: Upload session log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-session-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: logs/signal_session.log
+          if-no-files-found: ignore
+          retention-days: 14
 
   # GitHub disables scheduled workflows after 60 days without repo activity; this keeps it alive.
   keepalive:

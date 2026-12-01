@@ -48,17 +48,24 @@ APScheduler is NO LONGER used (the session engine is the only scheduler).
 
 Daily session (all times Asia/Kathmandu; every slot is idempotent and recorded in a stage ledger)
 -------------------------------------------------------------------------------------------------
+There is NO pre-market / pre-session calculation. Nothing is calculated before the first market candle
+(10:45-11:00) has completed. Every calculation slot runs at its candle's END (+SIGNAL_SETTLE_SECONDS, 20 s) and
+refuses to run earlier.
+
 | NPT   | Stage      | What happens |
 |-------|------------|--------------|
-| 10:25 | init       | wake: DB health check, schema check, rebuild UPSERT strategy (runs on EVERY process start) |
-| 10:30 | presession | settle anything completed but unprocessed (e.g. yesterday); nothing of today is complete yet |
-| 11:00 | tick 15m   | closes the 10:45 PRE-SESSION candle (+20 s). The 10:30 candle completed 10:45 (no run, by design) |
+| 10:25 | init       | wake: DB health check, schema check, daily-alias resolution, UPSERT strategy (health only, no calculation) |
+| 11:00 | tick 15m   | candle 10:45-11:00 (the first market candle) |
 | 11:05 | confirm    | market-day decision (11:05:30): a candle dated today must exist, else "no trading data today" -> exit |
-| 11:15-15:00 | tick 15m | every 15 minutes (+20 s); 11:15 is the first REGULAR candle (11:00-11:15) |
-| 12:00 13:00 14:00 15:00 | tick 1h | candles 11:00-12:00 ... 14:00-15:00 (+20 s) |
-| 15:05 | daily      | 1d candle (+20 s) |
-| 15:08 | wrapup     | process leftovers + candles corrected after we read them, verify completeness, final summary |
+| 11:15 ... 15:00 | tick 15m | every 15 minutes: 11:15 -> 11:00-11:15 ... 15:00 -> 14:45-15:00 (17 ticks in total) |
+| 12:00 13:00 14:00 15:00 | tick 1h | candles 11:00-12:00, 12:00-13:00, 13:00-14:00, 14:00-15:00 |
+| 15:05 | daily      | the COMPLETED daily candle of today; only when validated (READY), else retried; never before 15:00 |
+| 15:08 | wrapup     | leftovers + corrected candles, verify completeness; daily is NOT calculated here unless validated |
 | 15:35 | idle       | loop mode: log idle, sleep until next 10:25. --single-day: exits right after wrap-up instead |
+
+Each tick first polls the candle table until the expected window is READY (SIGNAL_READY_TIMEOUT), then
+calculates, and on EVERY tick also recalculates symbols whose source candles anywhere in their calculation
+window were written/corrected after the indicator row was calculated (SIGNAL_STALE_EVERY_TICK=0 disables that).
 
 Session rules
 -------------
@@ -70,7 +77,7 @@ Session rules
   stages ran; losing it costs nothing but a cheap replay.
 * Catch-up policy: every slot that is already due when the process starts or wakes up is handled in order, but
   missed ticks of one timeframe are COALESCED into one run (the watermark logic computes the newest completed
-  candle anyway). Missed init/presession/confirm/daily/wrapup run once, immediately.
+  candle anyway). Missed init/confirm/daily/wrapup run once, immediately.
 * A tick waits up to SIGNAL_READY_TIMEOUT seconds for the candle it expects to appear (the floorsheet engine
   writes candles ~3 s after the boundary). On timeout it processes what is complete and the next tick catches up.
 * A failed slot is retried (3 attempts, 30 s apart); the data stays consistent because every batch is one transaction.
@@ -80,16 +87,24 @@ Session rules
 Settings (environment)
 ----------------------
 SIGNAL_TRADING_DAYS (default: all days), SIGNAL_HOLIDAYS, SIGNAL_NAIVE_TZ, SIGNAL_BATCH_SIZE (25),
-SIGNAL_LOOKBACK (100), SIGNAL_SETTLE_SECONDS (20), SIGNAL_READY_TIMEOUT (90), SIGNAL_DB_RETRIES (3),
-SIGNAL_DB_RETRY_DELAY (2), SIGNAL_CANDLE_TABLE, SIGNAL_INDICATOR_TABLE, SIGNAL_STATE_PATH,
+SIGNAL_LOOKBACK (300; see warmup_study.py), SIGNAL_STABLE_CANDLES (200), SIGNAL_STRICT_WARMUP (0),
+SIGNAL_SESSION_FIRST_CANDLE (10:45; 10:30 restores use of the pre-open candle), SIGNAL_DAILY_TIMEFRAME,
+SIGNAL_READY_MIN_COVERAGE (0.5), SIGNAL_READY_STABLE_POLLS (2), SIGNAL_DAILY_REQUIRE_POST_CLOSE (0),
+SIGNAL_STALE_EVERY_TICK (1), SIGNAL_LOCK_NAME, SIGNAL_SETTLE_SECONDS (20), SIGNAL_READY_TIMEOUT (90),
+SIGNAL_DB_RETRIES (3), SIGNAL_DB_RETRY_DELAY (2), SIGNAL_CANDLE_TABLE, SIGNAL_INDICATOR_TABLE, SIGNAL_STATE_PATH,
 LOG_LEVEL (DEBUG shows each symbol).
+
+Concurrency: --run and --once take a PostgreSQL SESSION advisory lock (pg_try_advisory_lock) on one dedicated
+connection; a second process exits 0 without work. --no-lock disables it. The lock needs a DIRECT / session-mode
+connection (a transaction-mode pooler is detected and refused). Also set a GitHub `concurrency:` group.
 
 ## Check before the first write
 1. `--diagnose`: if candle_start is `timestamp without time zone` and shows Nepal wall-clock
    values, set `SIGNAL_NAIVE_TZ=Asia/Kathmandu` (default `UTC`). With timestamptz the setting is ignored.
-2. Candle grid: the floorsheet engine writes 15m candles at 10:30, 10:45 (pre-session) then 11:00, 11:15 ...;
-   1h candles at 11:00, 12:00 ... 14:00; the 1d candle at 11:00. The calculator never assumes a grid: it uses
-   candle_start + timeframe length, so any grid works as long as the end time is <= market close.
+2. Candle grid: the floorsheet engine is documented to write 15m candles at 10:30, 10:45, 11:00 ...; 1h candles at
+   11:00 ... 14:00; the 1d candle at 11:00 (NOT verified against the scraper by this code). Intraday candles that
+   start before SIGNAL_SESSION_FIRST_CANDLE (10:45) or at/after 15:00 are not market-session candles: they are
+   excluded from calculation AND history, in SQL and in Python.
 3. Compare a few values with your charting tool. Check `volume_sma_20` convention (below).
 
 ## Conventions and limits
@@ -101,6 +116,9 @@ LOG_LEVEL (DEBUG shows each symbol).
 - Early closes are not modelled (15:00 close assumed).
 - technical_indicators keeps ONE latest row per (symbol, timeframe). Candle history stays in market_candles and
   indicators are recomputed from it; no indicator history table is created (that would be a schema change).
+  Consequently a missed tick is never "lost": the next run computes the newest completed candle from full history.
+- A window with no candle is classified NO_TRADES only when a LATER candle exists; the last window of a day
+  cannot be told apart from a writer failure using candles alone (it is reported NOT_GENERATED).
 
 ## Troubleshooting
 | Symptom | Check |
@@ -144,6 +162,7 @@ Calculation conventions
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -188,26 +207,56 @@ def _table_name(env: str, default: str) -> str:
 CANDLE_TABLE = _table_name("SIGNAL_CANDLE_TABLE", "market_candles")
 INDICATOR_TABLE = _table_name("SIGNAL_INDICATOR_TABLE", "technical_indicators")
 
-# "1day" and "1d" are both accepted; whichever the table does not use is a no-op.
+# Supported timeframes. "1day" is the CANONICAL daily timeframe; "1d" is a legacy alias that is only used when
+# that is what the database actually stores (see resolve_daily_timeframes: one logical daily series is never
+# processed twice).
+CANONICAL_DAILY = "1day"
+DAILY_ALIASES: tuple[str, ...] = ("1day", "1d")
 TIMEFRAMES: tuple[str, ...] = ("15m", "1h", "1day", "1d")
-DAILY_JOB_TIMEFRAMES = ["1day", "1d"]
+DAILY_JOB_TIMEFRAMES = list(DAILY_ALIASES)          # narrowed in place by set_daily_timeframes() at start-up
 _TIMEFRAME_LENGTH = {
     "15m": pd.Timedelta(minutes=15),
     "1h": pd.Timedelta(hours=1),
     "1day": pd.Timedelta(days=1),
-    "1d": pd.Timedelta(days=1),  # alias, in case rows use '1d'
+    "1d": pd.Timedelta(days=1),  # legacy alias
 }
 _DAILY_TIMEFRAMES = {"1day", "1d"}
+# Typical completed candles per NEPSE trading day (10:45-15:00 session); only used to bound SQL scans.
+_CANDLES_PER_DAY = {"15m": 17, "1h": 4, "1day": 1, "1d": 1}
 
 MARKET_TZ = "Asia/Kathmandu"
 MARKET_CLOSE = time(15, 0)
+
+
+def _env_time(name: str, default: str) -> time:
+    raw = os.getenv(name, default).strip()
+    try:
+        return time.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be HH:MM, got {raw!r}") from exc
+
+
+# First valid INTRADAY candle start of a session (NPT). The first 15m candle is the real market period
+# 10:45-11:00. Candles that start earlier (e.g. the 10:30 pre-open candle some writers emit) are not
+# market-session candles: they are never calculated on and never used as indicator history.
+# SIGNAL_SESSION_FIRST_CANDLE=10:30 restores the old behaviour.
+SESSION_FIRST_CANDLE = _env_time("SIGNAL_SESSION_FIRST_CANDLE", "10:45")
 # Zone of the values in a "timestamp WITHOUT time zone" column (ignored for timestamptz).
 NAIVE_TZ = os.getenv("SIGNAL_NAIVE_TZ", "UTC")
+ZoneInfo(NAIVE_TZ)  # fail fast on a typo; the name is also interpolated into SQL, so keep it a plain identifier
+if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", NAIVE_TZ):
+    raise ValueError(f"SIGNAL_NAIVE_TZ must be a plain tz name, got {NAIVE_TZ!r}")
 
-# Candles fetched per (symbol, timeframe). Slowest indicator needs 34 candles;
-# the extra history lets the recursive (EMA / Wilder) values converge.
-DEFAULT_LOOKBACK = 100
-LOOKBACK = int(os.getenv("SIGNAL_LOOKBACK", "100"))
+# Candles used per (symbol, timeframe). Recursive indicators (EMA, MACD, Wilder RSI) forget their SMA seed
+# geometrically; measured on synthetic data (warmup_study.py) the latest value differs from a 3000-candle
+# history by up to 0.06 RSI points / 0.02 % of price (MACD) with 100 candles, ~5e-5 with 200 and ~3e-8 with 300.
+DEFAULT_LOOKBACK = 300
+LOOKBACK = int(os.getenv("SIGNAL_LOOKBACK", str(DEFAULT_LOOKBACK)))
+# History below which RSI / EMA / MACD are still "provisional" (seed not yet forgotten, error > ~1e-4).
+STABLE_CANDLES = int(os.getenv("SIGNAL_STABLE_CANDLES", "200"))
+# SIGNAL_STRICT_WARMUP=1: store NULL for the recursive indicators while history < STABLE_CANDLES instead of a
+# provisional number (default off = previous behaviour: store as soon as the seed exists, count + log it).
+STRICT_WARMUP = os.getenv("SIGNAL_STRICT_WARMUP", "0") == "1"
 
 RSI_PERIOD = 14
 MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
@@ -216,6 +265,8 @@ BB_PERIOD, BB_STD = 20, 2.0
 VOLUME_PERIOD = 20
 
 CANDLE_COLUMNS = ["stock_symbol", "timeframe", "candle_start", "open", "high", "low", "close", "volume"]
+# Columns actually fetched: updated_at lets us record WHICH version of the source candles an indicator row used.
+FETCH_COLUMNS = [*CANDLE_COLUMNS, "updated_at"]
 INDICATOR_COLUMNS = [
     "rsi_14", "macd_line", "macd_signal", "macd_histogram",
     "ema_9", "ema_21", "bb_upper", "bb_middle", "bb_lower",
@@ -279,21 +330,107 @@ def _as_naive(value: datetime) -> datetime:
     return _utc(value).tz_convert(NAIVE_TZ).tz_localize(None).to_pydatetime()
 
 
+_COLUMN_TYPE_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _candle_start_type(session: Session) -> str:
+    """information_schema data_type of market_candles.candle_start (cached per process: the DDL does not change)."""
+    key = (CANDLE_TABLE, "candle_start")
+    if key not in _COLUMN_TYPE_CACHE:
+        _COLUMN_TYPE_CACHE[key] = str(session.execute(
+            text("SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() "
+                 "AND table_name = :t AND column_name = 'candle_start'"), {"t": CANDLE_TABLE}).scalar())
+    return _COLUMN_TYPE_CACHE[key]
+
+
+def _has_candle_column(session: Session, column: str) -> bool:
+    """Whether market_candles has ``column`` (cached): optional columns must never break a fetch."""
+    key = (CANDLE_TABLE, f"has:{column}")
+    if key not in _COLUMN_TYPE_CACHE:
+        found = session.execute(
+            text("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                 "AND table_name = :t AND column_name = :c"), {"t": CANDLE_TABLE, "c": column}).first()
+        _COLUMN_TYPE_CACHE[key] = "yes" if found else "no"
+    return _COLUMN_TYPE_CACHE[key] == "yes"
+
+
 def _db_param(session: Session, value: datetime) -> datetime:
     """Express a query bound the same way market_candles.candle_start is stored."""
-    data_type = session.execute(
-        text("SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() "
-             "AND table_name = :t AND column_name = 'candle_start'"), {"t": CANDLE_TABLE}).scalar()
-    return _as_naive(value) if data_type == "timestamp without time zone" else value
+    return _as_naive(value) if _candle_start_type(session) == "timestamp without time zone" else value
+
+
+def _local_time_sql(session: Session, column: str = "candle_start") -> str:
+    """SQL expression: the NPT wall-clock time of ``column`` (handles timestamptz and naive columns)."""
+    if _candle_start_type(session) == "timestamp without time zone":
+        return f"CAST(({column} AT TIME ZONE '{NAIVE_TZ}') AT TIME ZONE '{MARKET_TZ}' AS time)"
+    return f"CAST({column} AT TIME ZONE '{MARKET_TZ}' AS time)"
+
+
+def session_window_sql(session: Session, alias: str = "") -> str:
+    """Predicate: intraday candles must START inside the market session [SESSION_FIRST_CANDLE, MARKET_CLOSE).
+
+    Daily candles are exempt (their start is a date marker, not a session time). A candle starting at or after
+    the close (or before the first market candle) is not a valid market-session candle.
+    """
+    p = f"{alias}." if alias else ""
+    first, close = SESSION_FIRST_CANDLE.strftime("%H:%M:%S"), MARKET_CLOSE.strftime("%H:%M:%S")
+    daily = ", ".join(f"'{t}'" for t in DAILY_ALIASES)
+    local = _local_time_sql(session, f"{p}candle_start")
+    return f"({p}timeframe IN ({daily}) OR ({local} >= TIME '{first}' AND {local} < TIME '{close}'))"
 
 
 # Same validity rules as _clean_candles, applied IN SQL so that LIMIT counts only usable candles
 # (a few bad rows can no longer leave a symbol with fewer than ``lookback`` valid candles).
-_VALID_CANDLE_SQL = (
-    "open > 0 AND high > 0 AND low > 0 AND close > 0 "
-    "AND high >= GREATEST(open, low, close) AND low <= LEAST(open, high, close) "
-    "AND (volume IS NULL OR volume >= 0)"
-)
+def valid_candle_sql(session: Session, alias: str = "") -> str:
+    p = f"{alias}." if alias else ""
+    return (
+        f"{p}open > 0 AND {p}high > 0 AND {p}low > 0 AND {p}close > 0 "
+        f"AND {p}high >= GREATEST({p}open, {p}low, {p}close) AND {p}low <= LEAST({p}open, {p}high, {p}close) "
+        f"AND ({p}volume IS NULL OR {p}volume >= 0) AND {session_window_sql(session, alias)}"
+    )
+
+
+def in_session_window(candle_start: pd.Series, timeframe: str, market_tz: str = MARKET_TZ) -> pd.Series:
+    """Python twin of :func:`session_window_sql` for aware UTC ``candle_start`` values (boolean mask)."""
+    if timeframe in _DAILY_TIMEFRAMES or candle_start.empty:
+        return pd.Series(True, index=candle_start.index)
+    local = candle_start.dt.tz_convert(market_tz)
+    tod = local.dt.hour * 60 + local.dt.minute
+    first = SESSION_FIRST_CANDLE.hour * 60 + SESSION_FIRST_CANDLE.minute
+    close = MARKET_CLOSE.hour * 60 + MARKET_CLOSE.minute
+    return (tod >= first) & (tod < close)
+
+
+def resolve_daily_timeframes(present: Iterable[str], newest: Optional[dict[str, Any]] = None,
+                             override: Optional[str] = None) -> list[str]:
+    """Pick the ONE daily timeframe string to process (a logical timeframe is never processed twice).
+
+    ``present``: timeframe values found in market_candles. ``newest``: {timeframe: newest candle_start} used to
+    break a tie when both aliases exist (the alias that is still being written wins; then the canonical one).
+    ``override``: SIGNAL_DAILY_TIMEFRAME.
+    """
+    if override:
+        if override not in DAILY_ALIASES:
+            raise ValueError(f"SIGNAL_DAILY_TIMEFRAME must be one of {DAILY_ALIASES}, got {override!r}")
+        return [override]
+    found = [t for t in DAILY_ALIASES if t in set(present)]
+    if not found:
+        return [CANONICAL_DAILY]
+    if len(found) == 1:
+        return found
+    newest = newest or {}
+    ranked = sorted(found, key=lambda t: (newest.get(t) is not None, newest.get(t), t == CANONICAL_DAILY))
+    return [ranked[-1]]
+
+
+def set_daily_timeframes(tfs: Sequence[str]) -> None:
+    """Narrow the daily job list in place (module-level list, shared by schedule + wrap-up)."""
+    DAILY_JOB_TIMEFRAMES[:] = list(tfs)
+
+
+def active_timeframes() -> tuple[str, ...]:
+    """The timeframes this engine actually processes: 15m, 1h and the single resolved daily alias."""
+    return ("15m", "1h", *DAILY_JOB_TIMEFRAMES)
 
 
 def get_candles_batch(
@@ -305,8 +442,10 @@ def get_candles_batch(
 ) -> dict[str, pd.DataFrame]:
     """Newest ``lookback`` candles for each symbol, in ONE query.
 
-    Duplicate candle_start rows resolve to the most recently updated one, and do
-    not consume the LIMIT. Incomplete candles are not filtered here.
+    Duplicate candle_start rows resolve deterministically: newest ``updated_at``, then newest ``created_at``,
+    then the physical row (ctid) as a last resort, so repeated runs always pick the same row. Duplicates do
+    not consume the LIMIT. Candles outside the market session window are excluded in SQL. Incomplete candles
+    are not filtered here (see :func:`filter_completed_candles`).
     """
     if timeframe not in _TIMEFRAME_LENGTH:
         raise ValueError(f"Unsupported timeframe {timeframe!r}; expected one of {TIMEFRAMES}")
@@ -317,18 +456,19 @@ def get_candles_batch(
     if as_of is not None:
         bound = "AND candle_start <= :as_of"
         params["as_of"] = _db_param(session, as_of)
+    created_order = ", created_at DESC NULLS LAST" if _has_candle_column(session, "created_at") else ""
     sql = f"""
         SELECT c.* FROM unnest(CAST(:symbols AS text[])) AS s(sym)
         CROSS JOIN LATERAL (
             SELECT DISTINCT ON (candle_start)
-                   stock_symbol, timeframe, candle_start, open, high, low, close, volume
+                   stock_symbol, timeframe, candle_start, open, high, low, close, volume, updated_at
             FROM {CANDLE_TABLE}
-            WHERE stock_symbol = s.sym AND timeframe = :tf AND {_VALID_CANDLE_SQL} {bound}
-            ORDER BY candle_start DESC, updated_at DESC NULLS LAST
+            WHERE stock_symbol = s.sym AND timeframe = :tf AND {valid_candle_sql(session)} {bound}
+            ORDER BY candle_start DESC, updated_at DESC NULLS LAST{created_order}, ctid DESC
             LIMIT :limit
         ) AS c
     """
-    df = pd.DataFrame(session.execute(text(sql), params).all(), columns=CANDLE_COLUMNS)
+    df = pd.DataFrame(session.execute(text(sql), params).all(), columns=FETCH_COLUMNS)
     return {sym: _clean_candles(g) for sym, g in df.groupby("stock_symbol", sort=False)}
 
 
@@ -369,11 +509,27 @@ def _clean_candles(df: pd.DataFrame) -> pd.DataFrame:
     if rejected:
         logger.warning("Rejected %d invalid OHLCV candle(s); reasons include non-finite/non-positive prices, inconsistent OHLC, or negative volume", rejected)
     out = out.loc[valid]
+    if "timeframe" in out and len(out):
+        tf = str(out["timeframe"].iloc[0])
+        in_window = in_session_window(out["candle_start"], tf)
+        outside = int((~in_window).sum())
+        if outside:
+            logger.warning("Rejected %d %s candle(s) starting outside the market session [%s, %s)", outside, tf,
+                           SESSION_FIRST_CANDLE.strftime("%H:%M"), MARKET_CLOSE.strftime("%H:%M"))
+        out = out.loc[in_window]
     duplicates = int(out.duplicated(subset=["candle_start"], keep=False).sum())
     if duplicates:
         logger.warning("Detected %d duplicate timestamp row(s); newest source update retained", duplicates)
+    # Deterministic: order by (candle_start, updated_at) with a STABLE sort, keep the last of each timestamp.
+    # ``updated_at`` itself stays in its RAW stored form (it is later compared by PostgreSQL against the value we
+    # store as source_updated_at, so it must round-trip untouched); a UTC copy is used for ordering only.
+    if "updated_at" in out:
+        out = out.assign(_upd=pd.to_datetime(out["updated_at"], utc=True, errors="coerce"))
+        out = out.sort_values(["candle_start", "_upd"], kind="mergesort", na_position="first").drop(columns="_upd")
+    else:
+        out = out.sort_values("candle_start", kind="mergesort")
     out = out.drop_duplicates(subset=["candle_start"], keep="last")
-    return out.sort_values("candle_start").reset_index(drop=True)
+    return out.sort_values("candle_start", kind="mergesort").reset_index(drop=True)
 
 
 def filter_completed_candles(
@@ -389,6 +545,13 @@ def filter_completed_candles(
     now = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now(tz="UTC")
     if now.tzinfo is None:
         now = now.tz_localize("UTC")
+    # A candle that starts at/after the close (or before the first market candle) is not a market-session candle.
+    in_window = in_session_window(candles["candle_start"], timeframe, market_tz)
+    if not in_window.all():
+        logger.warning("Ignoring %d %s candle(s) outside the market session window", int((~in_window).sum()), timeframe)
+        candles = candles.loc[in_window]
+        if candles.empty:
+            return candles
 
     local = candles["candle_start"].dt.tz_convert(market_tz)
     close_ts = local.dt.normalize() + pd.Timedelta(hours=market_close.hour, minutes=market_close.minute)
@@ -530,6 +693,62 @@ def calculate_all_indicators(candles: pd.DataFrame) -> pd.DataFrame:
 # ==========================================================================
 # 4b. Calculation orchestration (calculation only, no writes)
 # ==========================================================================
+@dataclass
+class CalcMeta:
+    """What a calculation was based on (stored with the indicator row so corrections can be detected)."""
+    history: int = 0                                  # completed candles used (after the lookback cut)
+    first_candle: Optional[pd.Timestamp] = None
+    last_candle: Optional[pd.Timestamp] = None
+    source_updated_at: Optional[datetime] = None      # newest updated_at among the source candles used (raw form)
+
+    @property
+    def provisional(self) -> bool:
+        """Recursive indicators (RSI/EMA/MACD) have not forgotten their SMA seed yet."""
+        return 0 < self.history < STABLE_CANDLES
+
+
+# Indicators that depend on the seed / full history (rolling-window ones are exact as soon as they exist).
+_RECURSIVE_COLUMNS = ["rsi_14", "macd_line", "macd_signal", "macd_histogram", "ema_9", "ema_21"]
+
+
+def calculate_with_meta(
+    session: Optional[Session],
+    stock_symbol: str,
+    timeframe: str,
+    lookback: int = DEFAULT_LOOKBACK,
+    as_of: Optional[datetime] = None,
+    tail: Optional[int] = None,
+    raw: Optional[pd.DataFrame] = None,
+) -> tuple[pd.DataFrame, CalcMeta]:
+    """Fetch, keep completed candles, compute indicators for one (symbol, timeframe) pair + provenance.
+
+    ``tail`` keeps only the last N result rows (warm-up rows are still used for the math, they are just not
+    returned). Insufficient history is explicit: indicators that cannot be computed are NaN, never zero.
+    """
+    if raw is None:
+        raw = get_historical_candles(session, stock_symbol, timeframe, lookback, as_of)
+    candles = filter_completed_candles(raw, timeframe, as_of)
+    if lookback and len(candles) > lookback:      # retrieval keeps a +3 margin for unfinished candles; use exactly `lookback`
+        candles = candles.tail(lookback).reset_index(drop=True)
+    meta = CalcMeta()
+    if candles.empty:
+        logger.info("%s %s: no completed candles", stock_symbol, timeframe)
+        return pd.DataFrame(columns=RESULT_COLUMNS), meta
+    meta.history = len(candles)
+    meta.first_candle, meta.last_candle = candles["candle_start"].iloc[0], candles["candle_start"].iloc[-1]
+    if "updated_at" in candles and candles["updated_at"].notna().any():
+        newest = candles["updated_at"].max()
+        meta.source_updated_at = newest.to_pydatetime() if hasattr(newest, "to_pydatetime") else newest
+    if len(candles) < MACD_SLOW + MACD_SIGNAL - 1:
+        logger.info(
+            "%s %s: only %d candles; slower indicators will be NaN", stock_symbol, timeframe, len(candles)
+        )
+    result = calculate_all_indicators(candles)
+    if STRICT_WARMUP and meta.provisional:
+        result[_RECURSIVE_COLUMNS] = np.nan     # explicit "not yet reliable" instead of a misleading number
+    return (result.tail(tail).reset_index(drop=True) if tail else result), meta
+
+
 def calculate_for_symbol_timeframe(
     session: Session,
     stock_symbol: str,
@@ -539,25 +758,8 @@ def calculate_for_symbol_timeframe(
     tail: Optional[int] = None,
     raw: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
-    """Fetch, filter to completed candles, compute indicators for one pair.
-
-    ``tail`` keeps only the last N result rows (warm-up rows are still used for
-    the math, they are just not returned).
-    """
-    if raw is None:
-        raw = get_historical_candles(session, stock_symbol, timeframe, lookback, as_of)
-    candles = filter_completed_candles(raw, timeframe, as_of)
-    if lookback and len(candles) > lookback:      # retrieval keeps a +3 margin for unfinished candles; use exactly `lookback`
-        candles = candles.tail(lookback).reset_index(drop=True)
-    if candles.empty:
-        logger.info("%s %s: no completed candles", stock_symbol, timeframe)
-        return pd.DataFrame(columns=RESULT_COLUMNS)
-    if len(candles) < MACD_SLOW + MACD_SIGNAL - 1:
-        logger.info(
-            "%s %s: only %d candles; slower indicators will be NaN", stock_symbol, timeframe, len(candles)
-        )
-    result = calculate_all_indicators(candles)
-    return result.tail(tail).reset_index(drop=True) if tail else result
+    """Public wrapper kept for compatibility: the result frame only (see :func:`calculate_with_meta`)."""
+    return calculate_with_meta(session, stock_symbol, timeframe, lookback, as_of, tail, raw)[0]
 
 
 def calculate_all(
@@ -608,7 +810,7 @@ def to_records(df: pd.DataFrame) -> list[dict[str, Any]]:
 # 4c. Independent tests (no database required)
 # ==========================================================================
 def _make_candles(prices: Sequence[float], volumes: Sequence[float], tf: str = "1h") -> pd.DataFrame:
-    start = pd.Timestamp("2026-01-04 04:45", tz="UTC")  # 10:30 Asia/Kathmandu
+    start = pd.Timestamp("2026-01-04 05:15", tz="UTC")  # 11:00 Asia/Kathmandu (a real session start)
     step = _TIMEFRAME_LENGTH[tf]
     return pd.DataFrame(
         {
@@ -661,10 +863,14 @@ def run_self_test() -> bool:
                        part[INDICATOR_COLUMNS].to_numpy(float), equal_nan=True)
     check("no look-ahead: prefix results equal full-series results", same)
 
-    c = _make_candles([100.0] * 3, [1, 1, 1], "1h")  # 10:30, 11:30, 12:30 NPT
-    as_of = pd.Timestamp("2026-01-04 07:00", tz="UTC")  # 12:45 NPT
+    c = _make_candles([100.0] * 3, [1, 1, 1], "1h")  # 11:00, 12:00, 13:00 NPT
+    as_of = pd.Timestamp("2026-01-04 07:30", tz="UTC")  # 13:15 NPT
     done = filter_completed_candles(c, "1h", as_of)
-    check("completed filter: 12:30 candle excluded at 12:45", len(done) == 2)
+    check("completed filter: 13:00-14:00 candle excluded at 13:15", len(done) == 2)
+    pre = _make_candles([100.0], [1], "15m")
+    pre["candle_start"] = pd.Timestamp("2026-01-04 04:45", tz="UTC")  # 10:30 NPT: before the first market candle
+    check("session window: 10:30 candle is not a market-session candle",
+          filter_completed_candles(pre, "15m", pd.Timestamp("2026-01-04 09:30", tz="UTC")).empty)
 
     last_c = _make_candles([100.0], [1], "1h")
     last_c["candle_start"] = pd.Timestamp("2026-01-04 08:45", tz="UTC")  # 14:30 NPT
@@ -681,9 +887,8 @@ def run_self_test() -> bool:
 # ==========================================================================
 NPT = ZoneInfo(MARKET_TZ)  # UTC+05:45, no DST
 
-WAKE_TIME = time(10, 25)             # wake: health + schema check
-PRESESSION_EXEC_TIME = time(10, 30)  # pre-session settle (nothing of today is complete yet)
-OPEN_TIME = time(11, 0)              # regular session; first tick closes the 10:45 pre-session candle
+WAKE_TIME = time(10, 25)             # wake: health + schema check ONLY (no calculation before a candle completes)
+OPEN_TIME = time(11, 0)              # first tick (11:00) processes the first market candle 10:45-11:00
 CLOSE_TIME = time(15, 0)             # market closes
 DAILY_TIME = time(15, 5)             # daily (1d) processing
 WRAPUP_TIME = time(15, 8)            # leftovers + corrected candles, verification, summary
@@ -693,6 +898,19 @@ CONFIRM_SECOND = 30
 TICK_MINUTES = (0, 15, 30, 45)
 # Hourly ticks at 12:00, 13:00, 14:00, 15:00 close the 11:00-12:00 ... 14:00-15:00 candles.
 HOURLY_EXECUTION_HOURS = (12, 13, 14, 15)
+
+# ---- candle readiness (see classify_readiness) ----
+# A window counts as PARTIAL when fewer symbols than this fraction of the PREVIOUS window's symbols have a candle.
+READY_MIN_COVERAGE = float(os.getenv("SIGNAL_READY_MIN_COVERAGE", "0.5"))
+# The candle count must be identical on this many consecutive polls (guards against a non-atomic writer).
+READY_STABLE_POLLS = int(os.getenv("SIGNAL_READY_STABLE_POLLS", "2"))
+# Daily: require the daily candle to have been written AT/AFTER the close (final update); default only warns.
+DAILY_REQUIRE_POST_CLOSE = os.getenv("SIGNAL_DAILY_REQUIRE_POST_CLOSE", "0") == "1"
+# Correction detection runs on EVERY tick (not only in the wrap-up). Set 0 to restore wrap-up-only detection.
+STALE_EVERY_TICK = os.getenv("SIGNAL_STALE_EVERY_TICK", "1") != "0"
+# Cross-process lock (PostgreSQL advisory lock). SIGNAL_LOCK_NAME separates independent deployments.
+LOCK_NAME = os.getenv("SIGNAL_LOCK_NAME", "nepse_signal_calculator")
+LOCK_HEARTBEAT_SECONDS = 60
 
 # The exchange calendar is NOT hard-coded (same philosophy as the floorsheet engine): candles decide whether a
 # day traded. SIGNAL_TRADING_DAYS only restricts the days when you set it; SIGNAL_HOLIDAYS is an explicit skip list.
@@ -724,6 +942,10 @@ STATE_PATH = Path(os.getenv("SIGNAL_STATE_PATH") or Path(__file__).resolve().par
 
 _UPSERT_COLUMNS = ["candle_start", *INDICATOR_COLUMNS]
 _KEY_COLUMNS = ("stock_symbol", "timeframe")
+# OPTIONAL provenance columns (added by the migration in --print-sql; used automatically when present):
+#   source_updated_at  timestamptz  newest updated_at of the source candles this row was calculated from
+#   source_candle_count integer     how many source candles were used
+SOURCE_COLUMNS = ("source_updated_at", "source_candle_count")
 
 
 # ==========================================================================
@@ -753,16 +975,24 @@ def next_session_start(now: datetime) -> datetime:
 class Slot:
     """One scheduled unit of work of the daily session."""
     at: datetime                              # when it becomes due (NPT)
-    stage: str                                # init | presession | confirm | tick | daily | wrapup | idle
+    stage: str                                # init | confirm | tick | daily | wrapup | idle
     key: str                                  # unique ledger key within the day
     timeframes: tuple[str, ...] = ()
     candle_start: Optional[datetime] = None   # the candle this slot expects to have just completed (NPT)
 
+    def candle_end(self) -> Optional[datetime]:
+        """End of the candle this slot processes (NPT); the slot may only run at/after this instant."""
+        if self.candle_start is None:
+            return None
+        if self.stage == "daily":
+            return at(self.candle_start.date(), CLOSE_TIME)
+        return self.candle_start + _TIMEFRAME_LENGTH[self.timeframes[0]].to_pytimedelta()
+
     def describe(self) -> str:
         if self.candle_start is None:
             return self.key
-        kind = "pre-session candle" if self.candle_start.time() < OPEN_TIME else "candle"
-        return f"{self.key} [{kind} {self.candle_start:%H:%M}]"
+        end = self.candle_end()
+        return f"{self.key} [candle {self.candle_start:%H:%M}-{end:%H:%M}]"
 
 
 def build_day_schedule(day: date, settle: Optional[int] = None) -> list[Slot]:
@@ -771,13 +1001,12 @@ def build_day_schedule(day: date, settle: Optional[int] = None) -> list[Slot]:
     open_dt, close_dt = at(day, OPEN_TIME), at(day, CLOSE_TIME)
     slots = [
         Slot(at(day, WAKE_TIME), "init", "init"),
-        Slot(at(day, PRESESSION_EXEC_TIME), "presession", "presession"),
         Slot(at(day, NO_TRADE_DECISION, CONFIRM_SECOND), "confirm", "confirm"),
     ]
     boundary = open_dt
     while boundary <= close_dt:
         hhmm = boundary.strftime("%H%M")
-        # boundary 11:00 closes the 10:45 PRE-SESSION candle; 11:15 closes the first regular candle (11:00)
+        # each 15m tick processes the candle that ended at its boundary: 11:00 -> 10:45-11:00 ... 15:00 -> 14:45-15:00
         slots.append(Slot(boundary + timedelta(seconds=s), "tick", f"tick:15m:{hhmm}", ("15m",),
                           boundary - timedelta(minutes=15)))
         if boundary.minute == 0 and boundary.hour in HOURLY_EXECUTION_HOURS:
@@ -786,7 +1015,7 @@ def build_day_schedule(day: date, settle: Optional[int] = None) -> list[Slot]:
         boundary += timedelta(minutes=15)
     slots += [
         Slot(at(day, DAILY_TIME, s), "daily", "daily", tuple(DAILY_JOB_TIMEFRAMES), open_dt),
-        Slot(at(day, WRAPUP_TIME), "wrapup", "wrapup", tuple(TIMEFRAMES)),
+        Slot(at(day, WRAPUP_TIME), "wrapup", "wrapup", active_timeframes()),
         Slot(at(day, SLEEP_TIME), "idle", "idle"),
     ]
     return sorted(slots, key=lambda x: x.at)  # stable: equal times keep insertion order
@@ -853,7 +1082,10 @@ class IndicatorRepository:
     * If it does not exist, the schema is NOT modified. A safe fallback
       (per-key advisory lock + UPDATE, then INSERT if nothing was updated) is
       used and a warning with the recommended DDL is logged.
-    * Older data never overwrites newer data (``candle_start`` guard).
+    * Older data never overwrites newer data: a row is replaced only by the same or a NEWER ``candle_start``;
+      for the SAME candle (a correction / recomputation) additionally only by a calculation based on the same
+      or NEWER source data (``source_updated_at``, when the optional column exists).
+    * Re-running an identical calculation is idempotent (same values; only the bookkeeping timestamps move).
     """
 
     def __init__(self, bind=engine) -> None:
@@ -862,7 +1094,11 @@ class IndicatorRepository:
                    if c not in self.table.c]
         if missing:
             raise RuntimeError(f"{INDICATOR_TABLE} is missing columns: {missing}")
+        self.has_source_cols = all(c in self.table.c for c in SOURCE_COLUMNS)
+        self.value_cols = [*_UPSERT_COLUMNS, *(SOURCE_COLUMNS if self.has_source_cols else ())]
         self.conflict_cols = self._detect_conflict_target(bind)
+        logger.info("Source tracking columns: %s", "present (corrections detected by source version)"
+                    if self.has_source_cols else "absent (fallback: candle.updated_at vs indicator.updated_at)")
         if self.conflict_cols:
             logger.info("UPSERT mode: ON CONFLICT %s", self.conflict_cols)
         else:
@@ -893,24 +1129,42 @@ class IndicatorRepository:
                 INDICATOR_TABLE)
         return None
 
+    def _guard(self, existing, incoming):
+        """SQL condition under which ``incoming`` may replace ``existing`` (never goes backwards)."""
+        newer_candle = existing.candle_start < incoming.candle_start
+        if not self.has_source_cols:
+            return existing.candle_start <= incoming.candle_start
+        same_candle_not_older_source = (existing.candle_start == incoming.candle_start) & (
+            existing.source_updated_at.is_(None) | incoming.source_updated_at.is_(None)
+            | (existing.source_updated_at <= incoming.source_updated_at))
+        return newer_candle | same_candle_not_older_source
+
     def upsert(self, session: Session, records: list[dict[str, Any]]) -> int:
-        """Upsert ``records`` (one per stock/timeframe) inside the caller's transaction."""
+        """Upsert ``records`` (one per stock/timeframe) inside the caller's transaction.
+
+        A record may carry ``updated_at``: the DATABASE clock value taken BEFORE its source candles were read, so
+        a correction committed between that read and this write still looks newer than the stored row.
+        """
         if not records:
             return 0
         now = datetime.now(timezone.utc)
         t = self.table
         if not getattr(t.c.candle_start.type, "timezone", False):
             records = [{**r, "candle_start": _as_naive(r["candle_start"])} for r in records]
-        rows = [{**r, "created_at": now, "updated_at": now} for r in records]
+        if self.has_source_cols:
+            records = [{**{c: None for c in SOURCE_COLUMNS}, **r} for r in records]
+        else:
+            records = [{k: v for k, v in r.items() if k not in SOURCE_COLUMNS} for r in records]
+        rows = [{"created_at": now, **r, "updated_at": r.get("updated_at") or now} for r in records]
 
         if self.conflict_cols:
             stmt = pg_insert(t).values(rows)
-            set_ = {c: stmt.excluded[c] for c in _UPSERT_COLUMNS}
+            set_ = {c: stmt.excluded[c] for c in self.value_cols}
             set_["updated_at"] = stmt.excluded.updated_at
             stmt = stmt.on_conflict_do_update(
                 index_elements=list(self.conflict_cols),
                 set_=set_,
-                where=t.c.candle_start <= stmt.excluded.candle_start,  # never go backwards
+                where=self._guard(t.c, stmt.excluded),
             )
             session.execute(stmt)
             return len(rows)
@@ -920,12 +1174,12 @@ class IndicatorRepository:
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
                 {"k": f"{INDICATOR_TABLE}:{r['stock_symbol']}:{r['timeframe']}"},
             )
-            values = {c: r[c] for c in _UPSERT_COLUMNS}
+            values = {c: r[c] for c in self.value_cols}
             res = session.execute(
                 update(t)
                 .where(t.c.stock_symbol == r["stock_symbol"], t.c.timeframe == r["timeframe"],
-                       t.c.candle_start <= r["candle_start"])
-                .values(**values, updated_at=now)
+                       self._guard_literal(t.c, r))
+                .values(**values, updated_at=r["updated_at"])
             )
             if res.rowcount == 0:
                 exists = session.execute(
@@ -936,6 +1190,24 @@ class IndicatorRepository:
                     session.execute(insert(t).values(**r))
                 # else: a NEWER row already exists -> leave it untouched
         return len(rows)
+
+    def _guard_literal(self, existing, r: dict[str, Any]):
+        """Same rule as :meth:`_guard` against literal values (fallback UPDATE path)."""
+        src = r.get("source_updated_at")
+        if not self.has_source_cols or src is None:
+            return existing.candle_start <= r["candle_start"]
+        newer_candle = existing.candle_start < r["candle_start"]
+        same_candle = (existing.candle_start == r["candle_start"]) & (
+            existing.source_updated_at.is_(None) | (existing.source_updated_at <= src))
+        return newer_candle | same_candle
+
+    def fetch_existing(self, session: Session, timeframe: str, symbols: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Stored rows of ``symbols`` for one timeframe (one query) - used to tell inserted / updated / unchanged."""
+        t = self.table
+        cols = [t.c.stock_symbol, t.c.candle_start, *(t.c[c] for c in INDICATOR_COLUMNS)]
+        rows = session.execute(select(*cols).where(t.c.timeframe == timeframe, t.c.stock_symbol.in_(list(symbols)))).all()
+        names = ["stock_symbol", "candle_start", *INDICATOR_COLUMNS]
+        return {r[0]: dict(zip(names, r)) for r in rows}
 
 
 _repo: Optional[IndicatorRepository] = None
@@ -958,13 +1230,22 @@ def get_repo(force_new: bool = False) -> IndicatorRepository:
 class TimeframeResult:
     timeframe: str
     candidates: int = 0       # symbols with a completed candle in the recent window
-    pending: int = 0          # symbols whose latest completed candle is new
+    pending: int = 0          # symbols selected for (re)calculation: new candle OR corrected source candles
     upserted: int = 0
     insufficient: int = 0     # not enough history for any indicator yet
     calc_failures: int = 0
     failed_batches: int = 0
     inserted: int = 0
-    updated: int = 0
+    updated: int = 0          # stored row replaced with DIFFERENT values
+    unchanged: int = 0        # recalculated, identical values (bookkeeping timestamps only)
+    corrections: int = 0      # symbols selected because a source candle in their window changed
+    provisional: int = 0      # written with less history than STABLE_CANDLES (recursive indicators not settled)
+    latest_candle: Optional[pd.Timestamp] = None   # newest completed candle seen for this timeframe
+
+    @property
+    def skipped(self) -> int:
+        """Symbols with a completed candle that needed no work (already up to date) or had too little history."""
+        return max(self.candidates - self.pending, 0) + self.insufficient
 
 
 _INSUFFICIENT: set[tuple[str, str, pd.Timestamp]] = set()
@@ -981,12 +1262,12 @@ def find_latest_completed(session: Session, timeframe: str, as_of: datetime) -> 
     params = {"tf": timeframe, "cut": cut, "as_of": _db_param(session, as_of)}
     old = session.execute(
         text(f"SELECT stock_symbol, MAX(candle_start) FROM {CANDLE_TABLE} "
-             f"WHERE timeframe = :tf AND candle_start <= :cut AND {_VALID_CANDLE_SQL} GROUP BY stock_symbol"),
+             f"WHERE timeframe = :tf AND candle_start <= :cut AND {valid_candle_sql(session)} GROUP BY stock_symbol"),
         params).all()
     latest = {sym: _utc(ts) for sym, ts in old if sym}
     new = session.execute(
         text(f"SELECT stock_symbol, candle_start FROM {CANDLE_TABLE} WHERE timeframe = :tf "
-             f"AND candle_start > :cut AND candle_start <= :as_of AND {_VALID_CANDLE_SQL}"), params).all()
+             f"AND candle_start > :cut AND candle_start <= :as_of AND {valid_candle_sql(session)}"), params).all()
     if new:
         df = pd.DataFrame(new, columns=["stock_symbol", "candle_start"])
         df["candle_start"] = _utc_series(df["candle_start"])
@@ -1006,21 +1287,56 @@ def get_processed_candles(session: Session, timeframe: str) -> dict[str, pd.Time
     return {sym: _utc(ts) for sym, ts in rows if ts is not None}
 
 
-def find_stale_symbols(session: Session, timeframe: str) -> set[str]:
-    """Symbols whose stored indicator row is OLDER than a candle it was computed from.
+def stale_scan_floor(timeframe: str, as_of: datetime, lookback: int = LOOKBACK) -> datetime:
+    """Oldest candle_start worth scanning for a correction: comfortably BEFORE the start of the calculation window.
 
-    A candle (the newest one or one inside the 10-day history window) whose ``updated_at`` is later than the
-    indicator row's ``updated_at`` was written / corrected after we calculated: its row must be recomputed.
-    Everything else is left alone, so the wrap-up no longer recomputes every symbol blindly.
+    The window is the newest ``lookback`` candles, i.e. about lookback / candles-per-day trading days. Trading
+    days are ~5 of 7 calendar days and holidays cluster, so 1.6x + 10 days of margin is used. This only bounds the
+    SQL scan (index-friendly); it never narrows the window below ``lookback`` candles.
     """
+    per_day = _CANDLES_PER_DAY.get(timeframe, 1)
+    days = math.ceil(lookback / per_day * 1.6) + 10
+    return as_of - timedelta(days=days)
+
+
+def find_stale_symbols(session: Session, timeframe: str, as_of: Optional[datetime] = None,
+                       lookback: int = LOOKBACK) -> set[str]:
+    """Symbols whose stored indicator row was calculated from source candles that have SINCE changed.
+
+    The check covers EVERY candle of the actual calculation window (the newest ``lookback`` valid candles at or
+    before the stored row's candle), not an arbitrary number of calendar days: a correction 15 days (or 15 weeks)
+    old that is still inside the window is found. A source candle counts as changed when its ``updated_at`` is
+    later than the version the row was calculated from:
+
+    * with the optional ``source_updated_at`` column: that recorded source version (immune to clock skew);
+    * otherwise: the indicator row's own ``updated_at`` (which the engine sets from the DATABASE clock taken
+      before the candles were read).
+
+    With ``source_candle_count`` present, a window whose candle COUNT differs from the recorded one (a back-fill
+    or a deleted candle) is also stale. Inserts of newer candles are handled by the normal watermark logic.
+    """
+    repo = get_repo()
+    ref = "COALESCE(i.source_updated_at, i.updated_at)" if repo.has_source_cols else "i.updated_at"
+    count_check = ""
+    if repo.has_source_cols:
+        count_check = (" OR (i.source_candle_count IS NOT NULL AND i.source_candle_count <> "
+                       "(SELECT COUNT(*) FROM win w2 WHERE w2.stock_symbol = i.stock_symbol AND w2.rn <= :lookback))")
+    as_of = as_of or now_npt()
+    params = {"tf": timeframe, "lookback": lookback,
+              "floor": _db_param(session, stale_scan_floor(timeframe, as_of, lookback))}
     rows = session.execute(text(f"""
+        WITH win AS (
+            SELECT c.stock_symbol, c.candle_start, c.updated_at,
+                   DENSE_RANK() OVER (PARTITION BY c.stock_symbol ORDER BY c.candle_start DESC) AS rn
+            FROM {CANDLE_TABLE} c
+            JOIN {INDICATOR_TABLE} i0 ON i0.stock_symbol = c.stock_symbol AND i0.timeframe = c.timeframe
+            WHERE c.timeframe = :tf AND c.candle_start >= :floor AND c.candle_start <= i0.candle_start
+              AND {valid_candle_sql(session, "c")}
+        )
         SELECT i.stock_symbol FROM {INDICATOR_TABLE} i
-        WHERE i.timeframe = :tf AND EXISTS (
-            SELECT 1 FROM {CANDLE_TABLE} c
-            WHERE c.stock_symbol = i.stock_symbol AND c.timeframe = i.timeframe
-              AND c.candle_start <= i.candle_start
-              AND c.candle_start > i.candle_start - interval '10 days'
-              AND c.updated_at > i.updated_at)"""), {"tf": timeframe}).scalars().all()
+        WHERE i.timeframe = :tf AND (
+            EXISTS (SELECT 1 FROM win w WHERE w.stock_symbol = i.stock_symbol AND w.rn <= :lookback
+                    AND w.updated_at > {ref}){count_check})"""), params).scalars().all()
     return {r for r in rows if r}
 
 
@@ -1050,19 +1366,61 @@ def _chunks(items: Sequence[str], size: int) -> Iterable[Sequence[str]]:
         yield items[i : i + size]
 
 
+def _db_now(session: Session) -> datetime:
+    """DATABASE clock (not the runner's): comparable with the writer's ``updated_at`` values."""
+    value = session.execute(text("SELECT clock_timestamp()")).scalar()
+    return value if isinstance(value, datetime) else datetime.now(timezone.utc)
+
+
+def _same_values(old: dict[str, Any], rec: dict[str, Any]) -> bool:
+    """True when a stored row already holds exactly the values of ``rec`` (same candle, same indicators)."""
+    try:
+        if _utc(old["candle_start"]) != _utc(rec["candle_start"]):
+            return False
+        for col in INDICATOR_COLUMNS:
+            a, b = _clean_number(old.get(col)), rec.get(col)
+            if (a is None) != (b is None):
+                return False
+            if a is not None and not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-8):
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _classify(records: Sequence[dict[str, Any]], existing: Optional[dict[str, dict[str, Any]]],
+              processed: dict[str, pd.Timestamp]) -> tuple[int, int, int]:
+    """(inserted, updated, unchanged). Without the stored rows, fall back to the watermark map (no 'unchanged')."""
+    ins = upd = same = 0
+    for r in records:
+        sym = r["stock_symbol"]
+        if existing is None:
+            upd, ins = (upd + 1, ins) if sym in processed else (upd, ins + 1)
+        elif sym not in existing:
+            ins += 1
+        elif _same_values(existing[sym], r):
+            same += 1
+        else:
+            upd += 1
+    return ins, upd, same
+
+
 def _process_batch(repo: IndicatorRepository, timeframe: str, symbols: Sequence[str],
                    as_of: datetime, res: TimeframeResult, processed: dict[str, pd.Timestamp]) -> None:
     """Calculate + upsert one batch in ONE transaction (all-or-nothing)."""
     with SessionLocal() as session:
         try:
             records: list[dict[str, Any]] = []
-            failures = insufficient = 0
+            failures = insufficient = provisional = 0
+            stamp = _db_now(session)               # taken BEFORE the candles are read (see IndicatorRepository.upsert)
             candles = get_candles_batch(session, symbols, timeframe, LOOKBACK, as_of)
+            fetched = repo.fetch_existing(session, timeframe, symbols)
+            existing = fetched if isinstance(fetched, dict) else None
             for sym in symbols:
                 try:
-                    out = calculate_for_symbol_timeframe(
+                    out, meta = calculate_with_meta(
                         session, sym, timeframe, LOOKBACK, as_of, tail=1,
-                        raw=candles.get(sym, pd.DataFrame(columns=CANDLE_COLUMNS)))
+                        raw=candles.get(sym, pd.DataFrame(columns=FETCH_COLUMNS)))
                     if out.empty:
                         continue
                     rec = _to_record(out.iloc[-1])
@@ -1073,10 +1431,17 @@ def _process_batch(repo: IndicatorRepository, timeframe: str, symbols: Sequence[
                     failures += 1
                     continue
                 if all(rec[c] is None for c in INDICATOR_COLUMNS):
-                    logger.debug("%s %s skipped: insufficient history", sym, timeframe)
+                    logger.debug("%s %s skipped: insufficient history (%d candles)", sym, timeframe, meta.history)
                     _INSUFFICIENT.add((sym, timeframe, pd.Timestamp(rec["candle_start"])))
                     insufficient += 1
                     continue
+                if meta.provisional:
+                    provisional += 1
+                    logger.debug("%s %s provisional: %d < %d candles of history", sym, timeframe, meta.history, STABLE_CANDLES)
+                rec["updated_at"] = stamp
+                if getattr(repo, "has_source_cols", False) is True:
+                    rec["source_updated_at"] = meta.source_updated_at
+                    rec["source_candle_count"] = meta.history
                 logger.debug("%s %s calculated for %s", sym, timeframe, rec["candle_start"])
                 records.append(rec)
             written = repo.upsert(session, records)
@@ -1084,10 +1449,12 @@ def _process_batch(repo: IndicatorRepository, timeframe: str, symbols: Sequence[
         except Exception:
             session.rollback()  # no partial writes
             raise
-    updated = sum(r["stock_symbol"] in processed for r in records)
+    ins, upd, same = _classify(records, existing, processed)
     res.upserted += written
-    res.updated += updated
-    res.inserted += len(records) - updated
+    res.inserted += ins
+    res.updated += upd
+    res.unchanged += same
+    res.provisional += provisional
     res.calc_failures += failures
     res.insufficient += insufficient
 
@@ -1097,7 +1464,8 @@ def process_timeframe(timeframe: str, as_of: datetime, recompute: bool = False,
     """Process every stock for one timeframe.
 
     By default only symbols with a new completed candle are processed.
-    ``stale_only`` adds the symbols whose source candles were written / corrected after their indicator row.
+    ``stale_only`` adds the symbols whose source candles (anywhere in their calculation window) were written or
+    corrected after their indicator row was calculated.
     ``recompute`` redoes all of them (picks up corrected / backfilled candles).
     """
     result = TimeframeResult(timeframe)
@@ -1105,19 +1473,21 @@ def process_timeframe(timeframe: str, as_of: datetime, recompute: bool = False,
 
     def scan() -> tuple[dict[str, pd.Timestamp], dict[str, pd.Timestamp], set[str]]:
         with SessionLocal() as s:
-            stale = find_stale_symbols(s, timeframe) if stale_only and not recompute else set()
+            stale = find_stale_symbols(s, timeframe, as_of, LOOKBACK) if stale_only and not recompute else set()
             return find_latest_completed(s, timeframe, as_of), get_processed_candles(s, timeframe), stale
 
     latest, processed, stale = retry_db(scan, f"scan {timeframe}")
     result.candidates = len(latest)
+    result.latest_candle = max(latest.values()) if latest else None
     pending = sorted(
         sym for sym, ts in latest.items()
         if recompute or sym in stale or ((sym not in processed or processed[sym] < ts)
                                          and (sym, timeframe, ts) not in _INSUFFICIENT)
     )
     result.pending = len(pending)
-    logger.info("[%s] DB read: newest completed candle for %d symbol(s), %d stored indicator row(s), %d stale, %d pending",
-                timeframe, result.candidates, len(processed), len(stale), len(pending))
+    result.corrections = sum(1 for sym in pending if sym in stale)
+    logger.info("[%s] DB read: newest completed candle for %d symbol(s), %d stored indicator row(s), "
+                "%d corrected-source, %d pending", timeframe, result.candidates, len(processed), len(stale), len(pending))
     if not pending:
         logger.info("[%s] no new completed candles (symbols=%d); nothing to write", timeframe, result.candidates)
         return result
@@ -1161,10 +1531,13 @@ def run_cycle(timeframes: Sequence[str], as_of: Optional[datetime] = None,
                 r = TimeframeResult(tf, failed_batches=1)
             results.append(r)
             logger.info(
-                "[%s] CYCLE as_of=%s symbols=%d pending=%d | DB write: ok=%d (inserted=%d updated=%d, committed) "
-                "insufficient_history=%d calc_failures=%d failed_batches=%d (%.1fs)",
-                tf, as_of.strftime("%Y-%m-%d %H:%M:%S%z"), r.candidates, r.pending, r.upserted, r.inserted,
-                r.updated, r.insufficient, r.calc_failures, r.failed_batches,
+                "[%s] CYCLE as_of=%s candle=%s symbols=%d pending=%d skipped=%d | DB write: ok=%d (inserted=%d "
+                "updated=%d unchanged=%d, committed) corrections=%d provisional=%d insufficient_history=%d "
+                "calc_failures=%d failed_batches=%d (%.1fs)",
+                tf, as_of.strftime("%Y-%m-%d %H:%M:%S%z"),
+                r.latest_candle.tz_convert(NPT).strftime("%Y-%m-%d %H:%M") if r.latest_candle is not None else "-",
+                r.candidates, r.pending, r.skipped, r.upserted, r.inserted, r.updated, r.unchanged, r.corrections,
+                r.provisional, r.insufficient, r.calc_failures, r.failed_batches,
                 time_module.monotonic() - started)
     return results
 
@@ -1172,6 +1545,113 @@ def run_cycle(timeframes: Sequence[str], as_of: Optional[datetime] = None,
 # ==========================================================================
 # 8. Session engine (floorsheet-style daily lifecycle; the only scheduler)
 # ==========================================================================
+class LockLost(RuntimeError):
+    """The advisory-lock connection died: another process may now run. Never swallowed by the stage retry logic."""
+
+
+def advisory_key(name: str) -> int:
+    """Stable signed 64-bit key for pg_advisory_lock (same value in every process / Python version)."""
+    return int.from_bytes(hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest(), "big", signed=True)
+
+
+class ProcessLock:
+    """Cross-process mutual exclusion via a PostgreSQL SESSION-level advisory lock.
+
+    ``threading.Lock`` cannot stop two GitHub Actions runs (two OS processes). This lock lives in PostgreSQL:
+    held by one dedicated AUTOCOMMIT connection for the whole run, released by :meth:`release` or - if the process
+    is killed or the network drops - automatically by the server when that connection ends.
+
+    * ``acquire()`` is non-blocking (``pg_try_advisory_lock``): returns False when another run holds it.
+    * ``heartbeat()`` proves the connection (and so the lock) is still alive; raises :class:`LockLost` if not.
+    * A poolers in TRANSACTION mode (PgBouncer, some hosted proxies) hands out a different backend per transaction
+      and makes session locks meaningless: ``acquire()`` therefore verifies from a second connection that the lock
+      really is exclusive and refuses to claim it otherwise. Use a DIRECT / session-mode connection string.
+    """
+
+    def __init__(self, name: str = LOCK_NAME, connect: Optional[Callable[[], Any]] = None, selfcheck: bool = True) -> None:
+        self.name, self.key = name, advisory_key(name)
+        self._connect = connect or (lambda: engine.connect().execution_options(isolation_level="AUTOCOMMIT"))
+        self._selfcheck = selfcheck
+        self._conn: Any = None
+        self._pid: Any = None
+        self._beat_at = 0.0
+        self.held = False
+
+    def acquire(self) -> bool:
+        conn = self._connect()
+        try:
+            got = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self.key}).scalar())
+            if not got:
+                conn.close()
+                return False
+            self._pid = conn.execute(text("SELECT pg_backend_pid()")).scalar()
+            if self._selfcheck and not self._verify_exclusive():
+                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.key})
+                conn.close()
+                raise RuntimeError("advisory locks are not exclusive on this connection path (transaction-mode pooler?). "
+                                   "Use a direct / session-mode DATABASE_URL, or pass --no-lock and serialise runs "
+                                   "with the GitHub Actions `concurrency:` group instead.")
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self._conn, self.held, self._beat_at = conn, True, time_module.monotonic()
+        logger.info("LOCK acquired %r (key=%d, backend pid=%s)", self.name, self.key, self._pid)
+        return True
+
+    def _verify_exclusive(self) -> bool:
+        """A SECOND connection must NOT be able to take the lock we just took."""
+        other = self._connect()
+        try:
+            stolen = bool(other.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self.key}).scalar())
+            if stolen:
+                other.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.key})
+            return not stolen
+        finally:
+            other.close()
+
+    def heartbeat(self, force: bool = False) -> None:
+        """Cheap liveness probe, at most every LOCK_HEARTBEAT_SECONDS. Raises LockLost when the lock is gone."""
+        if not self.held:
+            return
+        if not force and time_module.monotonic() - self._beat_at < LOCK_HEARTBEAT_SECONDS:
+            return
+        try:
+            pid = self._conn.execute(text("SELECT pg_backend_pid()")).scalar()
+        except Exception as exc:  # noqa: BLE001
+            self.held = False
+            raise LockLost(f"advisory-lock connection lost ({type(exc).__name__}); another run may have started") from exc
+        if pid != self._pid:
+            self.held = False
+            raise LockLost(f"advisory-lock backend changed ({self._pid} -> {pid}); the lock is no longer held")
+        self._beat_at = time_module.monotonic()
+
+    def release(self) -> None:
+        conn, self._conn = self._conn, None
+        was_held, self.held = self.held, False
+        if conn is None:
+            return
+        try:
+            if was_held:
+                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.key})
+                logger.info("LOCK released %r", self.name)
+        except Exception:  # noqa: BLE001 - closing the connection releases it anyway
+            logger.warning("LOCK explicit unlock failed; closing the connection releases the lock", exc_info=True)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __enter__(self) -> "ProcessLock":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.release()
+
+
 class Probe(str, Enum):
     """Result of ONE read-only market-day check of market_candles."""
     TODAY_FOUND = "today_found"                  # a valid candle dated today (NPT) exists
@@ -1183,6 +1663,44 @@ class DayStatus(str, Enum):
     UNKNOWN = "unknown"
     TRADING = "trading_day"
     NO_TRADING = "no_trading_data_day"
+
+
+class Readiness(str, Enum):
+    """Is the candle window a scheduled slot expects safe to calculate on?"""
+    READY = "ready"                    # candles present, count stable, coverage plausible
+    GROWING = "growing"                # candle count still changing between polls: the writer is mid-way
+    PARTIAL = "partial"                # far fewer symbols than the previous window: probably incomplete
+    NO_TRADES = "no_trades_window"     # nothing for this window but LATER candles exist: the writer moved on
+    NOT_GENERATED = "not_generated"    # nothing yet and no later candle: not written yet / writer failure
+    UNKNOWN = "unknown"                # the check itself failed (database): says nothing about the data
+
+
+@dataclass(frozen=True)
+class SlotCounts:
+    """Raw facts read from market_candles for one slot's window."""
+    count: int                         # distinct symbols with a valid candle in the expected window
+    baseline: Optional[int]            # same for the PREVIOUS window of this timeframe (None = not applicable)
+    newer_exists: bool                 # a candle of this timeframe exists AFTER the window
+    last_update: Optional[datetime] = None   # newest updated_at inside the window (daily post-close check)
+
+
+def classify_readiness(counts: SlotCounts, previous_count: Optional[int] = None,
+                       min_coverage: float = READY_MIN_COVERAGE) -> Readiness:
+    """Pure decision (unit-tested). ``previous_count`` = count seen on the previous poll of the SAME window.
+
+    * No candle: ``NO_TRADES`` only when a later candle proves the writer already moved past the window,
+      otherwise ``NOT_GENERATED``. (A genuinely empty LAST window of the day cannot be told apart from a writer
+      failure from candles alone; it stays NOT_GENERATED.)
+    * Candles present but fewer than ``min_coverage`` x the previous window's symbols: ``PARTIAL``.
+    * Count differs from the previous poll: ``GROWING`` (wait until two consecutive polls agree).
+    """
+    if counts.count <= 0:
+        return Readiness.NO_TRADES if counts.newer_exists else Readiness.NOT_GENERATED
+    if counts.baseline and counts.count < min_coverage * counts.baseline:
+        return Readiness.PARTIAL
+    if previous_count is not None and previous_count != counts.count:
+        return Readiness.GROWING
+    return Readiness.READY
 
 
 # Ledger results that end a slot for the day. "failed" (retry pending) and "no_trading" are NOT final.
@@ -1336,8 +1854,9 @@ def gh_step_summary(lines: Sequence[str]) -> None:
 
 
 class SignalSession:
-    """ONE controlled daily session: init -> pre-session -> market-day confirmation -> 15m / 1h ticks ->
-    daily -> wrap-up (+ verification) -> idle / exit. Restart-safe: see the module docstring."""
+    """ONE controlled daily session: init -> market-day confirmation -> 15m / 1h ticks (each only after its
+    candle COMPLETED) -> daily (after the close) -> wrap-up (+ verification) -> idle / exit.
+    Restart-safe: see the module docstring. There is NO pre-market / pre-session calculation."""
 
     def __init__(self, clock: Any = None, state_path: Optional[Path] = STATE_PATH, single_day: bool = False,
                  force: bool = False, settle: Optional[int] = None) -> None:
@@ -1351,6 +1870,12 @@ class SignalSession:
         self.day = DayStatus.UNKNOWN
         self.verdict: Optional[str] = None
         self.verdict_detail = ""
+        self.last_ready: dict[str, Any] = {}
+        self.lock: Optional[ProcessLock] = None      # set by run_engine; heartbeat keeps the DB lock honest
+
+    def _beat(self) -> None:
+        if self.lock is not None:
+            self.lock.heartbeat()
 
     # ---- hooks (overridden by unit tests; the defaults talk to PostgreSQL) ------------------------------------
     def health_check(self) -> None:
@@ -1366,7 +1891,23 @@ class SignalSession:
         if problems:
             raise RuntimeError(f"Schema problems: {problems}")
         get_repo(force_new=True)
-        logger.info("DB health check OK: schema verified, UPSERT strategy detected")
+        self.resolve_timeframes()
+        logger.info("DB health check OK: schema verified, UPSERT strategy detected, timeframes=%s",
+                    list(active_timeframes()))
+
+    def resolve_timeframes(self) -> None:
+        """Inspect the timeframe values really stored and pick ONE daily alias (never process a logical series twice)."""
+        def query() -> dict[str, Any]:
+            with SessionLocal() as s:
+                rows = s.execute(text(f"SELECT timeframe, MAX(candle_start) FROM {CANDLE_TABLE} "
+                                      "WHERE timeframe = ANY(:t) GROUP BY timeframe"), {"t": list(DAILY_ALIASES)}).all()
+                return {tf: _utc(ts) for tf, ts in rows if ts is not None}
+        newest = retry_db(query, "resolve daily timeframe")
+        chosen = resolve_daily_timeframes(newest.keys(), newest, os.getenv("SIGNAL_DAILY_TIMEFRAME") or None)
+        if len(newest) > 1:
+            logger.warning("TIMEFRAME both %s exist in %s; processing ONLY %s (set SIGNAL_DAILY_TIMEFRAME to override). "
+                           "Rows stored under the other alias are left untouched.", sorted(newest), CANDLE_TABLE, chosen)
+        set_daily_timeframes(chosen)
 
     def probe_market_day(self, today: date) -> Probe:
         """Read-only: does market_candles hold a valid candle dated today (NPT)?"""
@@ -1384,18 +1925,46 @@ class SignalSession:
             return Probe.FAILED
         return Probe.TODAY_FOUND if found else Probe.NO_TODAY
 
-    def candle_ready(self, slot: Slot) -> bool:
-        """Has the candle this slot expects been written (by the floorsheet engine)? One symbol is enough:
-        the writer upserts a whole window in a single transaction."""
-        assert slot.candle_start is not None
+    def read_slot_counts(self, slot: Slot) -> SlotCounts:
+        """Read-only facts about the candle window this slot expects (one round trip).
 
-        def query() -> bool:
+        Intraday: the candle that STARTS exactly at ``slot.candle_start`` (the grid is fixed by the writer),
+        the previous window as coverage baseline, and whether any LATER candle exists (writer progressed).
+        Daily: any valid daily candle dated today (NPT), plus its newest ``updated_at``.
+        """
+        assert slot.candle_start is not None
+        tfs = list(slot.timeframes)
+
+        def query() -> SlotCounts:
             with SessionLocal() as s:
-                return s.execute(text(
-                    f"SELECT 1 FROM {CANDLE_TABLE} WHERE timeframe = ANY(:tfs) AND candle_start = :cs "
-                    "AND close > 0 LIMIT 1"),
-                    {"tfs": list(slot.timeframes), "cs": _db_param(s, slot.candle_start)}).first() is not None
-        return retry_db(query, f"candle-ready {slot.key}")
+                valid = valid_candle_sql(s)
+                if slot.stage == "daily":
+                    day = slot.candle_start.date()
+                    params = {"tfs": tfs, "lo": _db_param(s, at(day, time(0, 0))),
+                              "hi": _db_param(s, at(day + timedelta(days=1), time(0, 0)))}
+                    row = s.execute(text(
+                        f"SELECT COUNT(DISTINCT stock_symbol), MAX(updated_at) FROM {CANDLE_TABLE} "
+                        f"WHERE timeframe = ANY(:tfs) AND candle_start >= :lo AND candle_start < :hi AND {valid}"),
+                        params).first()
+                    return SlotCounts(int(row[0] or 0), None, False, row[1])
+                length = _TIMEFRAME_LENGTH[slot.timeframes[0]].to_pytimedelta()
+                cs = slot.candle_start
+                params = {"tfs": tfs, "cs": _db_param(s, cs), "prev": _db_param(s, cs - length),
+                          "nxt": _db_param(s, cs + timedelta(seconds=1))}
+                row = s.execute(text(
+                    f"SELECT (SELECT COUNT(DISTINCT stock_symbol) FROM {CANDLE_TABLE} "
+                    f"         WHERE timeframe = ANY(:tfs) AND candle_start = :cs AND {valid}), "
+                    f"       (SELECT COUNT(DISTINCT stock_symbol) FROM {CANDLE_TABLE} "
+                    f"         WHERE timeframe = ANY(:tfs) AND candle_start = :prev AND {valid}), "
+                    f"       EXISTS (SELECT 1 FROM {CANDLE_TABLE} WHERE timeframe = ANY(:tfs) "
+                    f"               AND candle_start >= :nxt AND {valid})"), params).first()
+                return SlotCounts(int(row[0] or 0), int(row[1] or 0) or None, bool(row[2]), None)
+        return retry_db(query, f"slot counts {slot.key}")
+
+    def candle_ready(self, slot: Slot) -> bool:
+        """Compatibility hook: True when the expected window is READY (or provably empty: the writer moved on)."""
+        counts = self.read_slot_counts(slot)
+        return classify_readiness(counts) in (Readiness.READY, Readiness.NO_TRADES)
 
     def process(self, timeframes: Sequence[str], as_of: datetime, stale_only: bool = False) -> list[TimeframeResult]:
         return run_cycle(list(timeframes), as_of, force=True, stale_only=stale_only)
@@ -1406,7 +1975,7 @@ class SignalSession:
 
         def query() -> None:
             with SessionLocal() as s:
-                for tf in TIMEFRAMES:
+                for tf in active_timeframes():
                     latest = find_latest_completed(s, tf, as_of)
                     processed = get_processed_candles(s, tf)
                     behind = sorted(sym for sym, ts in latest.items()
@@ -1428,25 +1997,66 @@ class SignalSession:
                             remaining / 60)
             first = False
             self.clock.sleep(min(remaining, SLEEP_CHUNK_SECONDS))
+            self._beat()
 
-    def _wait_candle_ready(self, slot: Slot) -> bool:
+    def _wait_candle_ready(self, slot: Slot) -> Readiness:
+        """Poll until the expected window is READY (count stable on READY_STABLE_POLLS consecutive polls) or the
+        window is provably empty (NO_TRADES), or SIGNAL_READY_TIMEOUT expires. Returns the LAST status; a timeout
+        is logged and the caller decides (ticks continue and are caught up later, the daily stage retries)."""
         deadline = self.clock.now() + timedelta(seconds=READY_TIMEOUT_SECONDS)
-        waited = False
+        label = f"{'/'.join(slot.timeframes)} {slot.candle_start:%H:%M}-{slot.candle_end():%H:%M}"
+        previous: Optional[int] = None
+        stable = 0
+        status = Readiness.UNKNOWN
+        counts: Optional[SlotCounts] = None
+        polls = 0
         while True:
+            polls += 1
             try:
-                if self.candle_ready(slot):
-                    if waited:
-                        logger.info("DB expected candle %s appeared", slot.candle_start.strftime("%H:%M"))
-                    return True
+                counts = self.read_slot_counts(slot)
+                status = classify_readiness(counts, previous)
+                # classify_readiness yields READY only when the count equals the previous poll's (or this is the
+                # first poll), and GROWING when it changed, so consecutive READY polls == a stable count.
+                stable = stable + 1 if status == Readiness.READY else 0
+                previous = counts.count if counts.count > 0 else None   # 0 -> N is arrival, not "still growing"
+                if status == Readiness.READY and stable >= READY_STABLE_POLLS:
+                    break
+                if status == Readiness.NO_TRADES:
+                    logger.info("READY %s: no candle for this window but a later candle exists -> no-trade interval "
+                                "(nothing to calculate; later candles carry the indicators)", label)
+                    break
             except Exception:  # noqa: BLE001
-                logger.exception("DB candle-ready check failed")
+                status = Readiness.UNKNOWN
+                logger.exception("READY check failed for %s (database); says nothing about the data", label)
             if self.clock.now() >= deadline:
-                logger.warning("DB expected %s candle %s not found after %ds; processing what is complete "
-                               "(a later tick catches up)", "/".join(slot.timeframes),
-                               slot.candle_start.strftime("%H:%M"), READY_TIMEOUT_SECONDS)
-                return False
-            waited = True
+                logger.warning("READY %s NOT ready after %ds: status=%s count=%s baseline=%s. Processing what is complete; "
+                               "the next tick / wrap-up catches up", label, READY_TIMEOUT_SECONDS, status.value,
+                               getattr(counts, "count", "?"), getattr(counts, "baseline", "?"))
+                break
             self.clock.sleep(READY_POLL_SECONDS)
+            self._beat()
+        if status == Readiness.READY:
+            logger.info("READY %s: %d symbol(s) have the candle (baseline %s, %d poll(s))", label, counts.count,
+                        counts.baseline if counts.baseline is not None else "-", polls)
+            self._check_daily_post_close(slot, counts)
+        self.last_ready = {"status": status.value, "symbols": getattr(counts, "count", None), "polls": polls}
+        return status
+
+    def _check_daily_post_close(self, slot: Slot, counts: SlotCounts) -> None:
+        """The daily candle is rewritten all day; a final update BEFORE the close means it may miss the last interval."""
+        if slot.stage != "daily" or counts.last_update is None:
+            return
+        try:
+            last = _utc(counts.last_update)
+        except Exception:  # noqa: BLE001
+            return
+        close = pd.Timestamp(at(slot.candle_start.date(), CLOSE_TIME))
+        if last < close:
+            msg = (f"daily candle last updated {last.tz_convert(NPT):%H:%M:%S} NPT, before the {CLOSE_TIME:%H:%M} close: "
+                   "it may not include the final interval")
+            if DAILY_REQUIRE_POST_CLOSE:
+                raise RuntimeError(msg + " (SIGNAL_DAILY_REQUIRE_POST_CLOSE=1): will retry")
+            logger.warning("READY %s", msg)
 
     # ---- market-day detection ---------------------------------------------------------------------------------
     def _set_day(self, status: DayStatus, why: str) -> None:
@@ -1486,17 +2096,6 @@ class SignalSession:
         logger.info("SESSION initialised for %s (mode=%s)", slot.at.date(), mode)
         return {}
 
-    def _stage_presession(self, slot: Slot, mode: str) -> dict[str, Any]:
-        today = slot.at.date()
-        results = self.process(TIMEFRAMES, self.clock.now())
-        self.stats.add(results)
-        if self._probe_once(today) != Probe.TODAY_FOUND:
-            logger.info("SESSION pre-session: no candle of %s yet (expected: the 10:30 candle is written at 10:45)", today)
-        logger.info("SESSION pre-session: today's 10:30 / 10:45 candles are NOT complete before 10:45 / 11:00 and are "
-                    "never treated as regular candles; the 11:15 tick is the first regular 15m run")
-        self._raise_on_failed_batches(results)
-        return {}
-
     def _stage_tick(self, slot: Slot, mode: str) -> dict[str, Any]:
         today = slot.at.date()
         if self.day == DayStatus.UNKNOWN and not self.force:
@@ -1507,15 +2106,65 @@ class SignalSession:
                 raise RuntimeError("market-day probe failed (database); will retry")
         if self.day == DayStatus.NO_TRADING:
             return {"result": "skipped", "note": "no trading data today"}
+        self.last_ready = {}
+        ready: Optional[Readiness] = None
         if mode == "normal" and slot.candle_start is not None:
-            self._wait_candle_ready(slot)
-        results = self.process(slot.timeframes, self.clock.now())
+            # never calculate before the candle has COMPLETED (guard against an early / mis-scheduled run)
+            end = slot.candle_end()
+            if end is not None and self.clock.now() < end:
+                raise RuntimeError(f"{slot.key} started at {self.clock.now():%H:%M:%S} before its candle ends at {end:%H:%M}")
+            ready = self._wait_candle_ready(slot)
+        started = time_module.monotonic()
+        results = self.process(slot.timeframes, self.clock.now(), stale_only=STALE_EVERY_TICK)
         self.stats.add(results)
+        self.log_execution(slot, results, ready, time_module.monotonic() - started)
         self._raise_on_failed_batches(results)
-        return {}
+        detail: dict[str, Any] = {}
+        if ready is not None:
+            detail.update(ready=ready.value, ready_symbols=self.last_ready.get("symbols"))
+        return detail
 
     def _stage_daily(self, slot: Slot, mode: str) -> dict[str, Any]:
-        return self._stage_tick(slot, mode)
+        """Daily indicators only from the COMPLETED daily candle. Not ready -> raise, so the slot is retried
+        (3 attempts) and the wrap-up gets another chance; nothing is calculated from a partial daily candle."""
+        today = slot.at.date()
+        if self.day == DayStatus.UNKNOWN and not self.force:
+            probe = self._probe_once(today)
+            if probe == Probe.NO_TODAY:
+                return {"result": "skipped", "note": f"no candle dated {today}"}
+            if probe == Probe.FAILED:
+                raise RuntimeError("market-day probe failed (database); will retry")
+        if self.day == DayStatus.NO_TRADING:
+            return {"result": "skipped", "note": "no trading data today"}
+        end = slot.candle_end()
+        if end is not None and self.clock.now() < end:
+            raise RuntimeError(f"daily stage started at {self.clock.now():%H:%M:%S} before the {end:%H:%M} close")
+        self.last_ready = {}
+        ready = self._wait_candle_ready(slot) if mode == "normal" else None
+        if ready is not None and ready != Readiness.READY:
+            raise RuntimeError(f"daily candle not ready ({ready.value}); will retry")
+        started = time_module.monotonic()
+        results = self.process(slot.timeframes, self.clock.now(), stale_only=STALE_EVERY_TICK)
+        self.stats.add(results)
+        self.log_execution(slot, results, ready, time_module.monotonic() - started)
+        self._raise_on_failed_batches(results)
+        return {"ready": ready.value} if ready is not None else {}
+
+    def log_execution(self, slot: Slot, results: Sequence[TimeframeResult], ready: Optional[Readiness],
+                      duration: float) -> None:
+        """ONE structured line per scheduled execution (grep EXEC): when, which candle, what happened."""
+        end = slot.candle_end()
+        for r in results:
+            logger.info(
+                "EXEC time_npt=%s tf=%s slot=%s candle=%s..%s actual_candle=%s ready=%s symbols=%d processed=%d "
+                "skipped=%d failed=%d corrections=%d inserted=%d updated=%d unchanged=%d provisional=%d "
+                "insufficient=%d failed_batches=%d duration=%.1fs",
+                self.clock.now().strftime("%Y-%m-%d %H:%M:%S"), r.timeframe, slot.key,
+                slot.candle_start.strftime("%H:%M") if slot.candle_start else "-", end.strftime("%H:%M") if end else "-",
+                r.latest_candle.tz_convert(NPT).strftime("%Y-%m-%d %H:%M") if r.latest_candle is not None else "-",
+                ready.value if ready is not None else "not_checked", r.candidates, r.upserted, r.skipped,
+                r.calc_failures, r.corrections, r.inserted, r.updated, r.unchanged, r.provisional, r.insufficient,
+                r.failed_batches, duration)
 
     def _stage_wrapup(self, slot: Slot, mode: str) -> dict[str, Any]:
         today = slot.at.date()
@@ -1526,18 +2175,41 @@ class SignalSession:
         if self.day == DayStatus.NO_TRADING:
             self.verdict, self.verdict_detail = "no_trading", "no candle dated today"
             return {"result": "skipped", "note": "no trading data today"}
-        # leftovers + candles that were corrected after we read them (stale_only), then verify
-        results = self.process(TIMEFRAMES, as_of, stale_only=True)
+        # leftovers + candles that were written / corrected after we read them (stale_only), then verify.
+        # The DAILY timeframe is only included when its candle is validated (READY) or its own stage already
+        # succeeded: the wrap-up must never calculate daily indicators from an unvalidated daily candle.
+        tfs = list(active_timeframes())
+        daily_blocked = False
+        if self.state.get("daily").get("result") not in ("ok", "caught_up", "skipped"):
+            dslot = next(x for x in build_day_schedule(today, self.settle) if x.stage == "daily")
+            try:
+                status = classify_readiness(self.read_slot_counts(dslot))
+            except Exception:  # noqa: BLE001
+                logger.exception("WRAPUP daily readiness check failed")
+                status = Readiness.UNKNOWN
+            if status != Readiness.READY:
+                daily_blocked = True
+                tfs = [t for t in tfs if t not in DAILY_JOB_TIMEFRAMES]
+                logger.error("WRAPUP daily candle not validated (%s): daily indicators NOT calculated", status.value)
+        started = time_module.monotonic()
+        results = self.process(tfs, as_of, stale_only=True)
         self.stats.add(results)
+        self.log_execution(slot, results, None, time_module.monotonic() - started)
         report = self.completeness(as_of)
         behind = sum(v["behind"] for v in report.values())
         for tf, v in report.items():
             logger.info("WRAPUP %-5s symbols=%d behind=%d%s", tf, v["symbols"], v["behind"],
                         f" sample={v['sample']}" if v["behind"] else "")
+        missed = self.missed_slots(slot.at.date())
+        if missed:
+            logger.warning("WRAPUP scheduled slots that did not complete normally: %s "
+                           "(PostgreSQL watermarks above are the source of truth for what is still missing)",
+                           ", ".join(f"{k}={v}" for k, v in missed.items()))
         failed_slots = [k for k in ("daily",) if self.state.get(k).get("result") == "failed_final"]
-        if behind or failed_slots:
+        if behind or failed_slots or daily_blocked:
             self.verdict = "degraded"
-            self.verdict_detail = f"{behind} symbol(s) behind after wrap-up; failed stages={failed_slots or '-'}"
+            self.verdict_detail = (f"{behind} symbol(s) behind after wrap-up; failed stages={failed_slots or '-'}"
+                                   + ("; daily candle not validated" if daily_blocked else ""))
         else:
             self.verdict, self.verdict_detail = "completed", "all timeframes up to date"
         s = self.stats
@@ -1547,6 +2219,17 @@ class SignalSession:
                    s.calc_failures, s.failed_batches)
         self._raise_on_failed_batches(results)
         return {"verdict": self.verdict}
+
+    def missed_slots(self, day: date) -> dict[str, str]:
+        """Calculation slots (ticks / daily) of ``day`` whose ledger result is not a plain success. Informational:
+        a coalesced / failed tick is not data loss (the watermark logic computes the newest completed candle)."""
+        out: dict[str, str] = {}
+        for slot in build_day_schedule(day, self.settle):
+            if slot.stage in ("tick", "daily"):
+                result = self.state.get(slot.key).get("result")
+                if result not in ("ok", "caught_up"):
+                    out[slot.key] = result or "never_ran"
+        return out
 
     def _stage_idle(self, slot: Slot, mode: str) -> dict[str, Any]:
         logger.info("SESSION idle: daily processing finished; next wake %s NPT", WAKE_TIME.strftime("%H:%M"))
@@ -1575,7 +2258,7 @@ class SignalSession:
         t0 = time_module.monotonic()
         try:
             detail = getattr(self, f"_stage_{slot.stage}")(slot, mode)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, LockLost):
             raise
         except Exception as exc:  # noqa: BLE001 - one failed stage must not stop the session
             logger.exception("STAGE FAIL %s (attempt %d/%d)", slot.key, attempt, SLOT_MAX_ATTEMPTS)
@@ -1622,6 +2305,7 @@ class SignalSession:
                     self.state.mark(s.key, "skipped", self.clock.now(), note="single-day: exit after wrap-up")
                 logger.info("SESSION single-day: wrap-up done, exiting instead of waiting until %s", SLEEP_TIME.strftime("%H:%M"))
                 break
+            self._beat()
             now = self.clock.now()
             due = [s for s in pending if self._next_wake(s) <= now]
             if not due:
@@ -1741,19 +2425,53 @@ def log_run_context() -> None:
         logger.info("SESSION this is a %s run (not the scheduled cron): missed slots are caught up", event)
 
 
+def acquire_run_lock(use_lock: bool, factory: Callable[[], ProcessLock] = ProcessLock) -> Optional[ProcessLock]:
+    """Take the cross-process lock. Returns the held lock, or None when ``use_lock`` is False.
+
+    Raises :class:`LockBusy` when another run holds it (the caller exits 0: that run covers the work).
+    """
+    if not use_lock:
+        logger.warning("LOCK disabled (--no-lock): nothing stops a second process from running concurrently")
+        return None
+    lock = factory()
+    if not retry_db(lock.acquire, "acquire advisory lock"):
+        raise LockBusy(f"another process holds the advisory lock {lock.name!r}")
+    return lock
+
+
+class LockBusy(RuntimeError):
+    """Another process already runs the engine."""
+
+
 def run_engine(single_day: bool, force: bool = False, clock: Any = None, state_path: Optional[Path] = STATE_PATH,
-               max_wait_minutes: Optional[float] = MAX_WAIT_BEFORE_WAKE_MINUTES) -> int:
-    logger.info("SESSION engine: tz=%s days=%s holidays=%d tables=%s->%s lookback=%d batch=%d",
-                MARKET_TZ, CRON_DAYS, len(HOLIDAYS), CANDLE_TABLE, INDICATOR_TABLE, LOOKBACK, BATCH_SIZE)
+               max_wait_minutes: Optional[float] = MAX_WAIT_BEFORE_WAKE_MINUTES, use_lock: bool = True) -> int:
+    logger.info("SESSION engine: tz=%s days=%s holidays=%d tables=%s->%s lookback=%d batch=%d first_candle=%s",
+                MARKET_TZ, CRON_DAYS, len(HOLIDAYS), CANDLE_TABLE, INDICATOR_TABLE, LOOKBACK, BATCH_SIZE,
+                SESSION_FIRST_CANDLE.strftime("%H:%M"))
     log_run_context()
     install_signal_handlers()
-    session = SignalSession(clock=clock, state_path=state_path, single_day=single_day, force=force)
+    lock: Optional[ProcessLock] = None
     try:
+        try:
+            lock = acquire_run_lock(use_lock)
+        except LockBusy as exc:
+            logger.warning("LOCK %s: exiting without work (the running process covers the session; "
+                           "a missed slot is caught up by the next run)", exc)
+            gh_annotation("notice", "Signal calculator not started", str(exc))
+            return 0
+        session = SignalSession(clock=clock, state_path=state_path, single_day=single_day, force=force)
+        session.lock = lock
         return session.run(max_wait_minutes)
     except KeyboardInterrupt:
         logger.info("SESSION stopped by user / signal: ledger is saved after every stage; re-run to resume")
         return 130
+    except LockLost as exc:
+        logger.error("LOCK LOST: %s. Stopping so two processes never write concurrently; re-run to resume.", exc)
+        gh_annotation("error", "Signal calculator lost its lock", str(exc))
+        return 1
     finally:
+        if lock is not None:
+            lock.release()
         close_database_connection()
         logger.info("SESSION engine stopped")
 
@@ -1996,8 +2714,9 @@ def run_tests() -> bool:
         def test_required_nepal_timetable(self):
             slots = {x.key: x for x in sc.build_day_schedule(self.D)}
             hms = lambda k: slots[k].at.strftime("%H:%M:%S")
-            self.assertEqual([hms(k) for k in ("init", "presession", "confirm", "daily", "wrapup", "idle")],
-                             ["10:25:00", "10:30:00", "11:05:30", "15:05:20", "15:08:00", "15:35:00"])
+            self.assertEqual([hms(k) for k in ("init", "confirm", "daily", "wrapup", "idle")],
+                             ["10:25:00", "11:05:30", "15:05:20", "15:08:00", "15:35:00"])
+            self.assertNotIn("presession", slots)
             t15 = sorted(k for k in slots if k.startswith("tick:15m"))
             self.assertEqual(len(t15), 17)
             self.assertEqual((t15[0], t15[-1]), ("tick:15m:1100", "tick:15m:1500"))
@@ -2019,8 +2738,8 @@ def run_tests() -> bool:
         def test_each_tick_targets_the_right_candle(self):
             slots = {x.key: x for x in sc.build_day_schedule(self.D)}
             hm = lambda k: slots[k].candle_start.strftime("%H:%M")
-            self.assertEqual(hm("tick:15m:1100"), "10:45")     # closes the PRE-SESSION candle, not a regular one
-            self.assertEqual(hm("tick:15m:1115"), "11:00")     # first REGULAR candle
+            self.assertEqual(hm("tick:15m:1100"), "10:45")     # the first MARKET candle 10:45-11:00 (not pre-market)
+            self.assertEqual(hm("tick:15m:1115"), "11:00")
             self.assertEqual((hm("tick:15m:1500"), hm("tick:1h:1200"), hm("tick:1h:1500"), hm("daily")),
                              ("14:45", "11:00", "14:00", "11:00"))
 
@@ -2066,6 +2785,7 @@ def run_tests() -> bool:
             self.calls, self.probes, self.health = [], [], 0
             self.probe_result = sc.Probe.TODAY_FOUND
             self.ready_at = None        # callable(now, slot) -> bool; None = candle always there
+            self.counts_fn = None       # callable(now, slot) -> SlotCounts (overrides ready_at)
             self.behind = 0
             self.fail = None            # {"after": time, "tf": ("15m",), "n": int}
             self.crash_at = None
@@ -2078,8 +2798,12 @@ def run_tests() -> bool:
             r = self.probe_result
             return r(self.clock.now()) if callable(r) else r
 
-        def candle_ready(self, slot):
-            return True if self.ready_at is None else self.ready_at(self.clock.now(), slot)
+        def read_slot_counts(self, slot):
+            now = self.clock.now()
+            if self.counts_fn is not None:
+                return self.counts_fn(now, slot)
+            ok = True if self.ready_at is None else self.ready_at(now, slot)
+            return sc.SlotCounts(100 if ok else 0, 100 if ok else None, False)
 
         def process(self, timeframes, as_of, stale_only=False):
             now = self.clock.now()
@@ -2098,6 +2822,12 @@ def run_tests() -> bool:
 
         def times(self, tfs):
             return [c[0] for c in self.calls if c[1] == tuple(tfs)]
+
+
+    def tick_time(h, m, s=20):
+        """Wall time a tick scheduled at h:m:s actually RUNS: the readiness check adds its stability polls."""
+        base = datetime(2026, 11, 26, h, m, s, tzinfo=sc.NPT)
+        return (base + timedelta(seconds=sc.READY_POLL_SECONDS * (sc.READY_STABLE_POLLS - 1))).strftime("%H:%M:%S")
 
 
     class SessionLifecycle(unittest.TestCase):
@@ -2120,15 +2850,23 @@ def run_tests() -> bool:
             s = self.session(10, 0)
             self.assertEqual(s.run(), 0)
             self.assertEqual(s.health, 1)
-            exp15 = [f"{h:02d}:{m:02d}:20" for h in range(11, 15) for m in (0, 15, 30, 45)] + ["15:00:20"]
+            ready_delay = sc.READY_POLL_SECONDS * (sc.READY_STABLE_POLLS - 1)         # stability polls before each tick runs
+            exp15 = [(datetime(2026, 11, 26, h, m, 20, tzinfo=sc.NPT) + timedelta(seconds=ready_delay)).strftime("%H:%M:%S")
+                     for h in range(11, 15) for m in (0, 15, 30, 45)]
+            exp15.append((datetime(2026, 11, 26, 15, 0, 20, tzinfo=sc.NPT) + timedelta(seconds=ready_delay)).strftime("%H:%M:%S"))
+            self.assertEqual(len(s.times(("15m",))), 17)
             self.assertEqual(s.times(("15m",)), exp15)
-            self.assertEqual(s.times(("1h",)), ["12:00:20", "13:00:20", "14:00:20", "15:00:20"])
-            self.assertEqual(s.times(("1day", "1d")), ["15:05:20"])
-            self.assertEqual(s.calls[0], ("10:30:00", tuple(sc.TIMEFRAMES), False))      # pre-session settle
-            self.assertEqual(s.calls[-1], ("15:08:00", tuple(sc.TIMEFRAMES), True))      # wrap-up: stale only
-            self.assertEqual(len(s.calls), 1 + 17 + 4 + 1 + 1)
-            self.assertEqual(len(set(s.calls)), len(s.calls))                             # nothing twice
+            self.assertEqual(len(s.times(("1h",))), 4)
+            self.assertEqual(len(s.times(("1day", "1d"))), 1)
+            self.assertTrue(s.times(("1day", "1d"))[0] >= "15:05:20")
+            # NOTHING runs before the first candle completes (11:00): no pre-market / pre-session calculation
+            self.assertGreaterEqual(s.calls[0][0], "11:00:20")
+            self.assertEqual(s.calls[0][1], ("15m",))
+            self.assertEqual(s.calls[-1][1:], (tuple(sc.active_timeframes()), True))     # wrap-up: stale only
+            self.assertEqual(len(s.calls), 17 + 4 + 1 + 1)
+            self.assertTrue(all(c[2] for c in s.calls))                                   # corrections checked on EVERY run
             self.assertEqual(s.clock.now().strftime("%H:%M"), "15:08")                    # single-day exits, no idle wait
+            self.assertFalse(any(c[0] < "11:00:00" for c in s.calls))
 
         def test_run_returns_exit_code_and_ledger_is_complete(self):
             s = self.session(10, 0)
@@ -2147,13 +2885,11 @@ def run_tests() -> bool:
             resumed = self.session(12, 50)
             self.assertEqual(resumed.run(), 0)
             self.assertEqual(resumed.health, 1)                                    # init runs on every start
-            self.assertNotIn(("10:30:00", tuple(sc.TIMEFRAMES), False), resumed.calls)   # pre-session not repeated
             t15 = resumed.times(("15m",))
             self.assertEqual(t15[0], "12:50:00")                                   # ONE catch-up for the missed 12:45 tick
-            self.assertEqual(t15[1:], [f"{h}:{m}:20" for h, m in
-                                       [(13, "00"), (13, "15"), (13, "30"), (13, "45"), (14, "00"), (14, "15"),
-                                        (14, "30"), (14, "45"), (15, "00")]])
-            self.assertEqual(resumed.times(("1h",)), ["13:00:20", "14:00:20", "15:00:20"])   # 12:00 was done before the crash
+            self.assertEqual(len(t15), 1 + 9)                                      # then 13:00 ... 15:00
+            self.assertEqual(len(resumed.times(("1h",))), 3)                       # 12:00 was done before the crash
+            self.assertTrue(all(c[0] >= "12:50:00" for c in resumed.calls))        # nothing replayed from before
             self.assertEqual(len(resumed.times(("1day", "1d"))), 1)
             self.assertTrue(done_before)
 
@@ -2163,7 +2899,7 @@ def run_tests() -> bool:
             self.assertEqual(len(s.times(("15m",))), 1)       # 17 missed ticks -> one catch-up
             self.assertEqual(len(s.times(("1h",))), 1)
             self.assertEqual(len(s.times(("1day", "1d"))), 1)
-            self.assertEqual(len([c for c in s.calls if c[2]]), 1)     # one wrap-up
+            self.assertEqual(len([c for c in s.calls if c[1] == tuple(sc.active_timeframes())]), 1)   # one wrap-up
             self.assertEqual(s.clock.now().strftime("%H:%M:%S"), "15:20:00")   # no waiting for 15:35 in single-day mode
 
         def test_start_after_close_with_a_complete_ledger_does_nothing_twice(self):
@@ -2177,7 +2913,7 @@ def run_tests() -> bool:
             s = self.session(10, 0, )
             s.probe_result = sc.Probe.NO_TODAY
             self.assertEqual(s.run(), 0)
-            self.assertEqual([c[0] for c in s.calls], ["10:30:00"])     # only the pre-session settle, no tick processed
+            self.assertEqual(s.calls, [])                               # no calculation at all on a day without candles
             self.assertLess(s.clock.now(), datetime(2026, 11, 26, 11, 7, tzinfo=sc.NPT))
             self.assertEqual(json.loads(self.ledger.read_text())["stages"]["confirm"]["result"], "no_trading")
 
@@ -2187,8 +2923,8 @@ def run_tests() -> bool:
             first.run()
             later = self.session(13, 0)                        # floorsheet engine recovered: candles exist now
             self.assertEqual(later.run(), 0)
-            self.assertEqual(later.times(("15m",))[:2], ["13:00:00", "13:00:20"])   # ONE catch-up, then the live ticks
-            self.assertEqual(later.times(("1h",))[:2], ["13:00:00", "13:00:20"])
+            self.assertEqual(later.times(("15m",))[:2], ["13:00:00", tick_time(13, 0)])   # ONE catch-up, then the live ticks
+            self.assertEqual(later.times(("1h",))[:2], ["13:00:00", tick_time(13, 0, 25)])   # stages run one after another
 
         def test_unverifiable_market_day_is_not_declared_non_trading(self):
             s = self.session(10, 0)
@@ -2213,7 +2949,7 @@ def run_tests() -> bool:
             s = self.session(10, 0)
             s.ready_at = lambda now, slot: now >= slot.at + timedelta(seconds=35)
             s.run()
-            self.assertEqual(s.times(("15m",))[0], "11:00:55")
+            self.assertEqual(s.times(("15m",))[0], "11:01:00")   # first sight 11:00:55 + one stability poll
 
         def test_expected_candle_missing_times_out_and_still_processes(self):
             s = self.session(10, 0)
@@ -2228,14 +2964,17 @@ def run_tests() -> bool:
             self.assertEqual(s.run(), 0)
             entry = json.loads(self.ledger.read_text())["stages"]["tick:15m:1115"]
             self.assertEqual((entry["result"], entry["attempts"]), ("ok", 3))
-            self.assertIn("11:16:20", s.times(("15m",)))
+            polls = sc.READY_POLL_SECONDS * (sc.READY_STABLE_POLLS - 1)
+            third_attempt = datetime(2026, 11, 26, 11, 15, 20, tzinfo=sc.NPT) + timedelta(
+                seconds=3 * polls + 2 * sc.SLOT_RETRY_DELAY_SECONDS)       # each attempt re-polls readiness
+            self.assertIn(third_attempt.strftime("%H:%M:%S"), s.times(("15m",)))
 
         def test_stage_gives_up_after_three_attempts_and_next_tick_covers(self):
             s = self.session(10, 0)
             s.fail = {"after": time(11, 15), "tf": ("15m",), "n": 3}
             self.assertEqual(s.run(), 0)                      # later ticks + clean verification: not degraded
             self.assertEqual(json.loads(self.ledger.read_text())["stages"]["tick:15m:1115"]["result"], "failed_final")
-            self.assertIn("11:30:20", s.times(("15m",)))
+            self.assertIn(tick_time(11, 30), s.times(("15m",)))
 
         def test_unresolved_symbols_after_wrapup_make_the_run_degraded(self):
             s = self.session(10, 0)
@@ -2258,10 +2997,10 @@ def run_tests() -> bool:
         def test_init_is_never_restored_from_the_ledger(self):
             st = sc.SessionState(self.ledger, self.D)
             st.mark("init", "ok", datetime(2026, 11, 26, 10, 25, tzinfo=sc.NPT))
-            st.mark("presession", "ok", datetime(2026, 11, 26, 10, 30, tzinfo=sc.NPT))
+            st.mark("confirm", "ok", datetime(2026, 11, 26, 11, 5, tzinfo=sc.NPT))
             loaded = sc.SessionState.load(self.ledger, self.D)
             self.assertFalse(loaded.is_final("init"))
-            self.assertTrue(loaded.is_final("presession"))
+            self.assertTrue(loaded.is_final("confirm"))
 
 
     class Processing(unittest.TestCase):
@@ -2350,8 +3089,12 @@ def run_tests() -> bool:
             sc.engine, sc.SessionLocal, sc._repo = cls.saved
             sc.IndicatorRepository.__init__.__defaults__ = cls.defaults
 
+        def t(self, i):
+            """i-th 15m candle on a realistic grid: 16 candles per day, 11:00 ... 14:45 NPT (inside the session)."""
+            return self.start + timedelta(days=i // 16, minutes=15 * (i % 16))
+
         def add(self, sym, n, offset=0):
-            rows = [{"s": sym, "t": self.start + timedelta(minutes=15 * i), "c": 100 + i % 7}
+            rows = [{"s": sym, "t": self.t(i), "c": 100 + i % 7}
                     for i in range(offset, offset + n)]
             with self.engine.begin() as c:
                 c.execute(self.text(
@@ -2364,7 +3107,7 @@ def run_tests() -> bool:
                     f"SELECT stock_symbol, candle_start FROM {sc.INDICATOR_TABLE}")).all())
 
         def test_lifecycle(self):
-            sc, late = self.sc, self.start + timedelta(days=30)  # older than any recent window
+            sc, late = self.sc, self.start + timedelta(days=60)  # older than any recent window
             self.add("AAA", 40)
             self.add("BBB", 40)
             first = sc.run_cycle(["15m"], late, force=True)[0]
@@ -2378,7 +3121,74 @@ def run_tests() -> bool:
             self.assertEqual(len(self.rows()), 3)
             # an older as_of must never move a row backwards
             sc.run_cycle(["15m"], self.start + timedelta(hours=7), force=True, recompute=True)
-            self.assertEqual(self.rows()["AAA"], self.start + timedelta(minutes=600))
+            self.assertEqual(self.rows()["AAA"], self.t(40))
+
+        # ---- NEW (written for review; require TEST_DATABASE_URL - NOT executed where no PostgreSQL exists) -----
+        def _record(self, sym, start, v=1.0):
+            return {"stock_symbol": sym, "timeframe": "15m", "candle_start": start,
+                    **{c: v for c in self.sc.INDICATOR_COLUMNS}}
+
+        def test_correction_older_than_ten_days_inside_the_window_is_detected(self):
+            sc = self.sc
+            self.reset()
+            self.add("AAA", 400)
+            self.add("BBB", 400)
+            as_of = self.start + timedelta(days=40)
+            first = sc.run_cycle(["15m"], as_of, force=True)[0]
+            self.assertEqual(first.inserted, 2)
+            self.assertEqual(sc.run_cycle(["15m"], as_of, force=True, stale_only=True)[0].pending, 0)
+            with self.engine.begin() as c:   # AAA: candle 150 (~24 days old, 249 candles back = INSIDE the 300 window)
+                c.execute(self.text(f"UPDATE {sc.CANDLE_TABLE} SET close = close + 5, high = high + 5, updated_at = now() "
+                                    "WHERE stock_symbol = 'AAA' AND candle_start = :t"), {"t": self.t(150)})
+                # BBB: candle 0 (399 back = OUTSIDE the window): must NOT trigger a recalculation
+                c.execute(self.text(f"UPDATE {sc.CANDLE_TABLE} SET updated_at = now() "
+                                    "WHERE stock_symbol = 'BBB' AND candle_start = :t"), {"t": self.t(0)})
+            r = sc.run_cycle(["15m"], as_of, force=True, stale_only=True)[0]
+            self.assertEqual((r.pending, r.corrections), (1, 1))
+            self.assertEqual(sc.run_cycle(["15m"], as_of, force=True, stale_only=True)[0].pending, 0)   # converged
+
+        def test_older_calculation_cannot_overwrite_newer_and_repeat_is_idempotent(self):
+            sc = self.sc
+            self.reset()
+            repo = sc.get_repo()
+            with sc.SessionLocal() as s:
+                repo.upsert(s, [self._record("ZZZ", self.t(10), 1.0)])
+                repo.upsert(s, [self._record("ZZZ", self.t(5), 9.0)])     # older candle: ignored
+                repo.upsert(s, [self._record("ZZZ", self.t(10), 1.0)])    # repeat: idempotent
+                s.commit()
+            with self.engine.connect() as c:
+                rows = c.execute(self.text(f"SELECT candle_start, rsi_14 FROM {sc.INDICATOR_TABLE} "
+                                           "WHERE stock_symbol = 'ZZZ'")).all()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0][0], float(rows[0][1])), (self.t(10), 1.0))
+            with sc.SessionLocal() as s:                                   # a NEWER candle does replace it
+                repo.upsert(s, [self._record("ZZZ", self.t(11), 2.0)])
+                s.commit()
+            with self.engine.connect() as c:
+                self.assertEqual(c.execute(self.text(f"SELECT candle_start FROM {sc.INDICATOR_TABLE}")).scalar(), self.t(11))
+
+        def test_advisory_lock_excludes_a_second_connection_and_releases(self):
+            sc = self.sc
+            connect = lambda: self.engine.connect().execution_options(isolation_level="AUTOCOMMIT")  # noqa: E731
+            a, b = sc.ProcessLock("sig_test_" + self.schema, connect), sc.ProcessLock("sig_test_" + self.schema, connect)
+            self.assertTrue(a.acquire())
+            try:
+                self.assertFalse(b.acquire())
+            finally:
+                a.release()
+            self.assertTrue(b.acquire())
+            b.release()
+
+        def test_failed_batch_rolls_back_completely(self):
+            sc = self.sc
+            self.reset()
+            repo = sc.get_repo()
+            s = sc.SessionLocal()
+            repo.upsert(s, [self._record("RB", self.t(3))])
+            s.rollback()
+            s.close()
+            with self.engine.connect() as c:
+                self.assertEqual(c.execute(self.text(f"SELECT COUNT(*) FROM {sc.INDICATOR_TABLE}")).scalar(), 0)
 
         # ---- session / retrieval tests against a real PostgreSQL ------------------------------------------
         TODAY = date(2026, 11, 26)
@@ -2472,8 +3282,9 @@ def run_tests() -> bool:
             self.assertEqual(len({(s, tf, st) for _, s, tf, st in events}), len(events))   # no candle written twice
             first = {(w.strftime("%H:%M:%S"), st.astimezone(sc.NPT).strftime("%H:%M"))
                      for w, s, tf, st in events if tf == "15m" and s == "AAA"}
-            self.assertIn(("11:00:20", "10:45"), first)                  # first tick closes the PRE-SESSION candle
-            self.assertIn(("11:15:20", "11:00"), first)                  # first REGULAR candle at 11:15
+            self.assertTrue(any(w.startswith("11:00:") and st == "10:45" for w, st in first))   # 11:00 -> candle 10:45-11:00
+            self.assertTrue(any(w.startswith("11:15:") and st == "11:00" for w, st in first))
+            self.assertNotIn("10:30", {st for _, st in first})            # the 10:30 pre-open candle is never calculated
             _, code2, events2 = self.run_day()                           # lost ledger + rerun: pure no-op
             self.assertEqual((code2, events2), (0, []))
 
@@ -2524,10 +3335,404 @@ def run_tests() -> bool:
             self.assertNotIn("RB", self.rows())
 
 
+    # ======================================================================================================
+    # New suites: schedule table, readiness, data handling, warm-up, locking, timeframe alias, SQL shape
+    # ======================================================================================================
+    class ScheduleTable(unittest.TestCase):
+        D = date(2026, 11, 26)
+
+        def slots(self):
+            return {x.key: x for x in sc.build_day_schedule(self.D)}
+
+        def test_15m_table_matches_the_specification(self):
+            sl = self.slots()
+            exp = {}
+            t = datetime(2026, 11, 26, 11, 0, tzinfo=sc.NPT)
+            while t <= datetime(2026, 11, 26, 15, 0, tzinfo=sc.NPT):
+                exp[t.strftime("%H:%M")] = ((t - timedelta(minutes=15)).strftime("%H:%M"), t.strftime("%H:%M"))
+                t += timedelta(minutes=15)
+            self.assertEqual(len(exp), 17)
+            for calc, (start, end) in exp.items():
+                slot = sl[f"tick:15m:{calc.replace(':', '')}"]
+                self.assertEqual((slot.candle_start.strftime("%H:%M"), slot.candle_end().strftime("%H:%M")), (start, end))
+                self.assertEqual(slot.at.strftime("%H:%M"), calc)
+
+        def test_hourly_table_matches_the_specification(self):
+            sl = self.slots()
+            exp = {"12:00": ("11:00", "12:00"), "13:00": ("12:00", "13:00"), "14:00": ("13:00", "14:00"),
+                   "15:00": ("14:00", "15:00")}
+            self.assertEqual(sorted(k for k in sl if k.startswith("tick:1h")), [f"tick:1h:{c.replace(':', '')}" for c in exp])
+            for calc, (a, b) in exp.items():
+                slot = sl[f"tick:1h:{calc.replace(':', '')}"]
+                self.assertEqual((slot.candle_start.strftime("%H:%M"), slot.candle_end().strftime("%H:%M")), (a, b))
+
+        def test_no_pre_market_slot_and_every_calculation_waits_for_its_candle_end(self):
+            sl = self.slots()
+            self.assertFalse(any(x.stage == "presession" for x in sl.values()))
+            self.assertFalse(hasattr(sc, "PRESESSION_EXEC_TIME"))
+            calc = [x for x in sl.values() if x.stage in ("tick", "daily")]
+            self.assertEqual(min(x.at for x in calc).strftime("%H:%M:%S"), "11:00:20")
+            for x in calc:
+                self.assertGreaterEqual(x.at, x.candle_end(), x.key)
+            self.assertFalse(hasattr(sc.SignalSession, "_stage_presession"))
+
+        def test_daily_only_after_close_and_no_conflict_at_15_00(self):
+            sl = self.slots()
+            self.assertGreater(sl["daily"].at, sc.at(self.D, time(15, 0)))
+            self.assertEqual(sl["daily"].at.strftime("%H:%M:%S"), "15:05:20")
+            order = [x.key for x in sc.build_day_schedule(self.D) if x.at >= sc.at(self.D, time(15, 0))]
+            self.assertEqual(order[:2], ["tick:15m:1500", "tick:1h:1500"])
+            self.assertLess(order.index("tick:1h:1500"), order.index("daily"))
+            self.assertLess(order.index("daily"), order.index("wrapup"))
+
+        def test_calculation_before_candle_end_is_refused(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 59, tzinfo=sc.NPT)), None, single_day=True)
+            slot = self.slots()["tick:15m:1100"]
+            with self.assertRaises(RuntimeError):
+                s_._stage_tick(slot, "normal")
+            self.assertEqual(s_.calls, [])
+
+        def test_weekend_style_non_trading_day_does_no_calculation(self):
+            with patch.object(sc, "TRADING_WEEKDAYS", frozenset(range(0, 5))):    # SIGNAL_TRADING_DAYS=mon..fri
+                s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 28, 10, 0, tzinfo=sc.NPT)), None, single_day=True)  # Saturday
+                self.assertEqual(s_.run(), 0)
+                self.assertEqual(s_.calls, [])
+
+        def test_each_candle_calculated_once_per_timeframe_in_a_clean_day(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            s_.run()
+            ticks = [c for c in s_.calls if c[1] in (("15m",), ("1h",))]
+            self.assertEqual(len(ticks), 21)
+            self.assertEqual(len({c[0][:5] + str(c[1]) for c in ticks}), 21)       # one run per (minute, timeframe)
+
+        def test_daily_not_ready_is_retried_and_never_calculated_from_a_partial_candle(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            s_.counts_fn = lambda now, slot: (sc.SlotCounts(0, None, False) if slot.stage == "daily" else sc.SlotCounts(100, 100, False))
+            s_.run()
+            self.assertTrue(all("1day" not in c[1] and "1d" not in c[1] for c in s_.calls))   # daily never calculated
+            self.assertNotIn(s_.state.get("daily").get("result"), ("ok", "caught_up"))
+
+
+    class ReadinessTests(unittest.TestCase):
+        C = sc.SlotCounts
+
+        def test_classification_distinguishes_every_case(self):
+            R = sc.Readiness
+            self.assertEqual(sc.classify_readiness(self.C(0, 90, False)), R.NOT_GENERATED)      # not written yet / failure
+            self.assertEqual(sc.classify_readiness(self.C(0, 90, True)), R.NO_TRADES)           # writer moved past: empty window
+            self.assertEqual(sc.classify_readiness(self.C(10, 100, False)), R.PARTIAL)          # far fewer than previous window
+            self.assertEqual(sc.classify_readiness(self.C(80, 100, False), previous_count=60), R.GROWING)
+            self.assertEqual(sc.classify_readiness(self.C(80, 100, False), previous_count=80), R.READY)
+            self.assertEqual(sc.classify_readiness(self.C(5, None, False)), R.READY)            # first window: no baseline
+            self.assertEqual(sc.classify_readiness(self.C(60, 100, False), min_coverage=0.5), R.READY)
+
+        def test_missing_candle_is_never_a_zero_candle(self):
+            df = sc._make_candles([10.0, 11.0, 12.0], [5, 5, 5], "15m")
+            self.assertEqual(len(sc.calculate_all_indicators(df)), 3)                           # no synthetic rows
+
+        def test_delayed_candle_waits_then_processes_and_logs_status(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            s_.counts_fn = lambda now, slot: sc.SlotCounts(0 if now < slot.at + timedelta(seconds=40) else 120, 120, False)
+            s_.run()
+            self.assertEqual(s_.times(("15m",))[0], "11:01:05")      # first sight 11:01:00 (+40s) + one stability poll
+
+        def test_growing_count_waits_for_stability(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            seen = {"n": 0}
+
+            def counts(now, slot):
+                if slot.key != "tick:15m:1100":
+                    return sc.SlotCounts(100, 100, False)
+                seen["n"] += 1
+                return sc.SlotCounts(min(40 + 20 * seen["n"], 100), 100, False)   # 60, 80, 100, 100 ...
+            s_.counts_fn = counts
+            s_.run()
+            self.assertGreaterEqual(seen["n"], 4)
+
+        def test_no_trade_window_proceeds_immediately(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            s_.counts_fn = lambda now, slot: (sc.SlotCounts(0, 50, True) if slot.key == "tick:15m:1130"
+                                              else sc.SlotCounts(100, 100, False))
+            s_.run()
+            self.assertIn(("11:30:20"), s_.times(("15m",)))                     # no 90 s timeout wait
+
+        def test_timeout_when_not_generated_still_runs_and_is_recorded(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 10, 0, tzinfo=sc.NPT)), None, single_day=True)
+            s_.counts_fn = lambda now, slot: sc.SlotCounts(0, 100, False)
+            s_.run()
+            self.assertEqual(s_.times(("15m",))[0], "11:01:50")
+
+
+    class DataHandling(unittest.TestCase):
+        def frame(self, rows, tf="15m"):
+            return pd.DataFrame({"stock_symbol": "X", "timeframe": tf,
+                                 "candle_start": [ts(t).tz_convert("UTC") for t, *_ in rows],
+                                 "open": [r[1] for r in rows], "high": [r[1] for r in rows],
+                                 "low": [r[1] for r in rows], "close": [r[1] for r in rows],
+                                 "volume": [r[2] for r in rows],
+                                 "updated_at": [pd.Timestamp(r[3], tz="UTC") for r in rows]})
+
+        def test_session_window_rejects_pre_open_and_post_close_candles(self):
+            df = self.frame([("2026-11-26 10:30", 1, 1, "2026-11-26"), ("2026-11-26 10:45", 2, 1, "2026-11-26"),
+                             ("2026-11-26 14:45", 3, 1, "2026-11-26"), ("2026-11-26 15:00", 4, 1, "2026-11-26"),
+                             ("2026-11-26 15:15", 5, 1, "2026-11-26")])
+            out = sc._clean_candles(df)
+            self.assertEqual(out.close.tolist(), [2.0, 3.0])
+            self.assertEqual(len(sc.filter_completed_candles(df, "15m", ts("2026-11-26 16:00"))), 2)   # same rule on raw frames
+            with patch.object(sc, "SESSION_FIRST_CANDLE", time(10, 30)):
+                self.assertEqual(sc._clean_candles(df).close.tolist(), [1.0, 2.0, 3.0])
+
+        def test_duplicate_timestamp_resolution_is_deterministic(self):
+            rows = [("2026-11-26 11:00", 10, 1, "2026-11-26 05:00"), ("2026-11-26 11:00", 11, 1, "2026-11-26 06:00"),
+                    ("2026-11-26 11:15", 12, 1, "2026-11-26 05:00"), ("2026-11-26 11:00", 99, 1, "2026-11-26 04:00")]
+            outs = []
+            for order in ([0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]):
+                out = sc._clean_candles(self.frame([rows[i] for i in order]))
+                outs.append(out.close.tolist())
+            self.assertEqual(outs[0], [11.0, 12.0])                               # newest updated_at wins
+            self.assertTrue(all(o == outs[0] for o in outs))                       # independent of input order
+
+        def test_out_of_order_input_is_sorted(self):
+            rows = [("2026-11-26 11:30", 3, 1, "2026-11-26"), ("2026-11-26 11:00", 1, 1, "2026-11-26"),
+                    ("2026-11-26 11:15", 2, 1, "2026-11-26")]
+            self.assertEqual(sc._clean_candles(self.frame(rows)).close.tolist(), [1.0, 2.0, 3.0])
+
+        def test_missing_volume_is_not_zero(self):
+            v = pd.Series([np.nan] + [100.0] * 25)
+            r = sc.calculate_rvol(v)
+            self.assertTrue(math.isnan(r.volume_sma_20.iloc[10]))                  # window contains a NaN -> unknown, not 0
+            self.assertTrue(math.isnan(r.rvol_20.iloc[10]))
+
+        def test_gap_in_time_is_not_filled(self):
+            p = [10.0 + i for i in range(30)]
+            full = sc._make_candles(p, [1] * 30, "15m")
+            gap = full.drop(index=[10, 11, 12]).reset_index(drop=True)
+            r = sc.calculate_all_indicators(gap)
+            self.assertEqual(len(r), 27)
+            ref = sc.calculate_all_indicators(sc._make_candles([x for i, x in enumerate(p) if i not in (10, 11, 12)], [1] * 27, "15m"))
+            np.testing.assert_allclose(r[sc.INDICATOR_COLUMNS].to_numpy(float), ref[sc.INDICATOR_COLUMNS].to_numpy(float), equal_nan=True)
+
+        def test_provisional_history_is_flagged_and_strict_warmup_blanks_recursive_values(self):
+            p = [100 + (i % 7) for i in range(60)]
+            raw = sc._make_candles(p, [10] * 60, "1h").assign(updated_at=pd.Timestamp("2026-01-01", tz="UTC"))
+            raw["candle_start"] = [ts("2026-01-04 11:00") + timedelta(days=i) for i in range(60)]
+            raw["candle_start"] = raw["candle_start"].dt.tz_convert("UTC")
+            _, meta = sc.calculate_with_meta(None, "TEST", "1day", 300, ts("2027-06-01 16:00"), raw=raw.assign(timeframe="1day"))
+            self.assertTrue(meta.provisional)
+            self.assertEqual(meta.history, 60)
+            self.assertIsNotNone(meta.source_updated_at)
+            with patch.object(sc, "STRICT_WARMUP", True):
+                out, _ = sc.calculate_with_meta(None, "TEST", "1day", 300, ts("2027-06-01 16:00"), tail=1, raw=raw.assign(timeframe="1day"))
+            self.assertTrue(out[sc._RECURSIVE_COLUMNS].isna().all().all())
+            self.assertFalse(math.isnan(out.bb_middle.iloc[0]))                    # exact (window) indicators are kept
+
+        def test_symbols_and_timeframes_are_independent(self):
+            a = sc._make_candles([float(x) for x in np.linspace(10, 20, 60)], [5] * 60, "1h")
+            b = sc._make_candles([float(x) for x in np.linspace(50, 40, 60)], [9] * 60, "1h").assign(stock_symbol="OTHER")
+            ra, rb = sc.calculate_all_indicators(a), sc.calculate_all_indicators(b)
+            self.assertNotEqual(ra.ema_21.iloc[-1], rb.ema_21.iloc[-1])
+            with self.assertRaises(ValueError):
+                sc.calculate_all_indicators(pd.concat([a, b]))
+            c = sc._make_candles([float(x) for x in np.linspace(10, 20, 60)], [5] * 60, "15m")
+            pd.testing.assert_frame_equal(ra[sc.INDICATOR_COLUMNS], sc.calculate_all_indicators(c)[sc.INDICATOR_COLUMNS])
+
+
+    class WarmUp(unittest.TestCase):
+        def test_100_vs_200_vs_300_candles(self):
+            rng = np.random.default_rng(11)
+            n = 1500
+            p = 300 * np.exp(np.cumsum(rng.normal(0, 0.015, n)))
+            ref = sc.calculate_all_indicators(sc._make_candles(p, np.full(n, 1000.0)))
+            worst = {w: 0.0 for w in (100, 200, 300)}
+            for e in range(900, 1400, 50):
+                for w in worst:
+                    last = sc.calculate_all_indicators(sc._make_candles(p[e - w + 1:e + 1], np.full(w, 1000.0))).iloc[-1]
+                    worst[w] = max(worst[w], abs(last.rsi_14 - ref.rsi_14.iloc[e]),
+                                   abs(last.macd_line - ref.macd_line.iloc[e]) / p[e] * 100)
+            self.assertGreater(worst[100], 1e-3)          # 100 candles: visibly different from the long-history value
+            self.assertLess(worst[200], 1e-3)
+            self.assertLess(worst[300], 1e-6)             # 300 candles: converged
+            self.assertLess(worst[300], worst[200] < worst[100] and worst[200] or 1)
+            self.assertEqual(sc.DEFAULT_LOOKBACK, 300)
+
+        def test_rolling_indicators_are_exact_with_a_short_window(self):
+            rng = np.random.default_rng(3)
+            p = 100 + np.cumsum(rng.normal(0, 1, 400)); v = rng.integers(10, 900, 400).astype(float)
+            full = sc.calculate_all_indicators(sc._make_candles(p, v)).iloc[-1]
+            short = sc.calculate_all_indicators(sc._make_candles(p[-30:], v[-30:])).iloc[-1]
+            for c in ("bb_middle", "bb_upper", "bb_lower", "volume_sma_20", "rvol_20"):
+                self.assertAlmostEqual(full[c], short[c], places=9, msg=c)
+
+
+    class FakePg:
+        """Minimal stand-in for PostgreSQL advisory-lock semantics (logic test only, NOT PostgreSQL)."""
+        def __init__(self, exclusive=True):
+            self.owner, self.exclusive, self.n = {}, exclusive, 0
+
+        def connect(self):
+            self.n += 1
+            return FakePg.Conn(self, self.n)
+
+        class Conn:
+            def __init__(self, srv, pid):
+                self.srv, self.pid, self.closed = srv, pid, False
+
+            def execute(self, sql, params=None):
+                if self.closed:
+                    raise RuntimeError("connection closed")
+                k = (params or {}).get("k")
+                val = None
+                if "pg_try_advisory_lock" in sql:
+                    cur = self.srv.owner.get(k)
+                    val = cur is None or cur == self.pid or not self.srv.exclusive
+                    if val:
+                        self.srv.owner[k] = self.pid
+                elif "pg_advisory_unlock" in sql:
+                    if self.srv.owner.get(k) == self.pid:
+                        del self.srv.owner[k]
+                    val = True
+                elif "pg_backend_pid" in sql:
+                    val = self.pid
+                return type("R", (), {"scalar": lambda _s: val})()
+
+            def close(self):
+                self.closed = True
+                for k in [k for k, v in self.srv.owner.items() if v == self.pid]:
+                    del self.srv.owner[k]
+
+
+    class LockTests(unittest.TestCase):
+        def setUp(self):
+            self._t = sc.text
+            sc.text = lambda q: q              # the fake connections read the SQL string
+            self.addCleanup(lambda: setattr(sc, "text", self._t))
+
+        def test_two_processes_cannot_hold_the_lock(self):
+            srv = FakePg()
+            a, b = sc.ProcessLock("t", srv.connect), sc.ProcessLock("t", srv.connect)
+            self.assertTrue(a.acquire())
+            self.assertFalse(b.acquire())
+            a.release()
+            self.assertTrue(b.acquire())
+            b.release()
+            self.assertEqual(srv.owner, {})
+
+        def test_lock_is_released_when_the_holder_dies(self):
+            srv = FakePg()
+            a = sc.ProcessLock("t", srv.connect)
+            a.acquire()
+            a._conn.close()                                     # process killed / network drop: server drops the session
+            self.assertTrue(sc.ProcessLock("t", srv.connect).acquire())
+            with self.assertRaises(sc.LockLost):
+                a.heartbeat(force=True)                         # and the old holder notices instead of assuming
+
+        def test_non_exclusive_pooler_is_detected_and_refused(self):
+            srv = FakePg(exclusive=False)
+            with self.assertRaises(RuntimeError):
+                sc.ProcessLock("t", srv.connect).acquire()
+
+        def test_busy_lock_means_exit_zero_without_work(self):
+            srv = FakePg()
+            holder = sc.ProcessLock("nepse_signal_calculator", srv.connect)
+            holder.acquire()
+            with patch.object(sc, "ProcessLock", lambda: sc.ProcessLock.__wrapped__) if False else patch.object(
+                    sc, "acquire_run_lock", side_effect=sc.LockBusy("busy")):
+                with patch.object(sc, "SignalSession") as ss:
+                    self.assertEqual(sc.run_engine(True), 0)
+                    ss.assert_not_called()
+
+        def test_lock_name_key_is_stable_and_distinct(self):
+            self.assertEqual(sc.advisory_key("a"), sc.advisory_key("a"))
+            self.assertNotEqual(sc.advisory_key("a"), sc.advisory_key("b"))
+            self.assertTrue(-2**63 <= sc.advisory_key("nepse_signal_calculator") < 2**63)
+
+
+    class TimeframeAndSql(unittest.TestCase):
+        def test_one_daily_alias_only(self):
+            self.assertEqual(sc.resolve_daily_timeframes({"1d"}), ["1d"])                      # legacy data keeps working
+            self.assertEqual(sc.resolve_daily_timeframes({"1day"}), ["1day"])
+            self.assertEqual(sc.resolve_daily_timeframes(set()), ["1day"])                     # canonical default
+            n = {"1d": ts("2026-11-20 11:00"), "1day": ts("2026-11-26 11:00")}
+            self.assertEqual(sc.resolve_daily_timeframes(n.keys(), n), ["1day"])               # never both
+            n["1d"] = ts("2026-11-27 11:00")
+            self.assertEqual(sc.resolve_daily_timeframes(n.keys(), n), ["1d"])
+            self.assertEqual(sc.resolve_daily_timeframes(n.keys(), n, "1day"), ["1day"])
+            with self.assertRaises(ValueError):
+                sc.resolve_daily_timeframes(set(), None, "daily")
+
+        def test_stale_scan_floor_covers_the_whole_window_and_exceeds_10_days(self):
+            as_of = ts("2026-11-26 15:00").to_pydatetime()
+            for tf in ("15m", "1h", "1day"):
+                days = (as_of - sc.stale_scan_floor(tf, as_of, 300)).days
+                trading_days_needed = math.ceil(300 / sc._CANDLES_PER_DAY[tf])
+                self.assertGreaterEqual(days, trading_days_needed * 7 / 5)     # 5-day trading week
+                self.assertGreater(days, 10)
+
+        def test_stale_sql_checks_the_calculation_window_not_ten_days(self):
+            captured = []
+
+            class Sess:
+                def execute(self, q, params=None):
+                    captured.append((q, params))
+                    return type("R", (), {"scalar": lambda _s: "timestamp with time zone",
+                                          "scalars": lambda _s: type("S", (), {"all": lambda _x: ["AAA"]})()})()
+            sc._COLUMN_TYPE_CACHE.clear()
+            repo = type("Repo", (), {"has_source_cols": True})()
+            with patch.object(sc, "text", lambda q: q), patch.object(sc, "get_repo", return_value=repo):
+                out = sc.find_stale_symbols(Sess(), "15m", ts("2026-11-26 12:00").to_pydatetime(), 300)
+            self.assertEqual(out, {"AAA"})
+            sql, params = captured[-1]
+            self.assertNotIn("10 days", sql)
+            self.assertIn("DENSE_RANK() OVER (PARTITION BY c.stock_symbol ORDER BY c.candle_start DESC)", sql)
+            self.assertIn("w.rn <= :lookback", sql)
+            self.assertIn("COALESCE(i.source_updated_at, i.updated_at)", sql)
+            self.assertIn("source_candle_count", sql)
+            self.assertEqual(params["lookback"], 300)
+            self.assertIn("Asia/Kathmandu", sql)                                       # session window applied
+            sc._COLUMN_TYPE_CACHE.clear()
+
+        def test_session_window_sql_for_both_column_types(self):
+            for typ, needle in (("timestamp with time zone", "candle_start AT TIME ZONE 'Asia/Kathmandu'"),
+                                ("timestamp without time zone", "AT TIME ZONE 'Asia/Kathmandu'")):
+                sc._COLUMN_TYPE_CACHE[(sc.CANDLE_TABLE, "candle_start")] = typ
+                q = sc.session_window_sql(None)
+                self.assertIn(needle, q)
+                self.assertIn("TIME '10:45:00'", q)
+                self.assertIn("< TIME '15:00:00'", q)
+            self.assertIn("AT TIME ZONE 'UTC') AT TIME ZONE", q)                      # naive: read in NAIVE_TZ first
+            sc._COLUMN_TYPE_CACHE.clear()
+
+        def test_classify_inserted_updated_unchanged(self):
+            T = ts("2026-11-26 11:00")
+            rec = {"stock_symbol": "A", "timeframe": "15m", "candle_start": T.to_pydatetime(), **{c: 1.0 for c in sc.INDICATOR_COLUMNS}}
+            same = {"stock_symbol": "A", "candle_start": T.to_pydatetime(), **{c: 1.0 for c in sc.INDICATOR_COLUMNS}}
+            diff = {**same, "rsi_14": 55.0}
+            self.assertEqual(sc._classify([rec], {"A": same}, {}), (0, 0, 1))
+            self.assertEqual(sc._classify([rec], {"A": diff}, {}), (0, 1, 0))
+            self.assertEqual(sc._classify([rec], {}, {}), (1, 0, 0))
+            self.assertEqual(sc._classify([rec], None, {"A": T}), (0, 1, 0))
+
+        def test_log_line_reports_the_required_fields(self):
+            s_ = FakeSession(sc.SimulatedClock(datetime(2026, 11, 26, 11, 0, 30, tzinfo=sc.NPT)), None)
+            r = sc.TimeframeResult("15m", candidates=10, pending=4, upserted=4, inserted=1, updated=2, unchanged=1,
+                                   corrections=1, latest_candle=ts("2026-11-26 10:45").tz_convert("UTC"))
+            slot = sc.build_day_schedule(date(2026, 11, 26))[3]
+            logging.disable(logging.NOTSET)
+            self.addCleanup(logging.disable, logging.CRITICAL)
+            with self.assertLogs("signal_engine", level="INFO") as cap:
+                s_.log_execution(slot, [r], sc.Readiness.READY, 1.5)
+            line = cap.output[0]
+            for key in ("time_npt=", "tf=15m", "candle=", "actual_candle=2026-11-26 10:45", "ready=ready", "symbols=10",
+                        "processed=4", "skipped=6", "failed=0", "corrections=1", "inserted=1", "updated=2",
+                        "unchanged=1", "duration="):
+                self.assertIn(key, line)
+
+
     loader = unittest.TestLoader()
     suite = unittest.TestSuite(
         loader.loadTestsFromTestCase(case)
-        for case in (Maths, Cleaning, Schedule, SessionLifecycle, Processing, Postgres))
+        for case in (Maths, Cleaning, Schedule, ScheduleTable, ReadinessTests, DataHandling, WarmUp, LockTests,
+                     TimeframeAndSql, SessionLifecycle, Processing, Postgres))
     logging.disable(logging.CRITICAL)
     try:
         return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
@@ -2581,6 +3786,27 @@ SELECT table_name, column_name, data_type, numeric_precision, numeric_scale
 FROM information_schema.columns
 WHERE table_name IN ('market_candles', 'technical_indicators') ORDER BY 1, ordinal_position;
 
+-- 11. Daily timeframe aliases actually stored (the engine processes ONE of them; see resolve_daily_timeframes)
+SELECT timeframe, COUNT(*), MAX(candle_start) FROM market_candles WHERE timeframe IN ('1day', '1d') GROUP BY 1;
+-- 12. Candles outside the market session window (excluded by the engine; informational)
+SELECT timeframe, COUNT(*) FROM market_candles
+WHERE timeframe IN ('15m', '1h')
+  AND (CAST(candle_start AT TIME ZONE 'Asia/Kathmandu' AS time) < TIME '10:45' OR
+       CAST(candle_start AT TIME ZONE 'Asia/Kathmandu' AS time) >= TIME '15:00')   -- timestamptz columns only
+GROUP BY 1;
+-- 13. Duplicate-candle ordering needs created_at/updated_at; confirm both exist
+SELECT column_name FROM information_schema.columns
+WHERE table_name = 'market_candles' AND column_name IN ('created_at', 'updated_at');
+
+-- OPTIONAL, ADDITIVE migration (nullable columns, no rewrite, safe to run on a live table). The engine detects the
+-- columns and then records WHICH source version each row used (precise, clock-skew-free correction detection):
+ALTER TABLE technical_indicators
+    ADD COLUMN IF NOT EXISTS source_updated_at  timestamptz,
+    ADD COLUMN IF NOT EXISTS source_candle_count integer;
+-- Rows written before the migration keep NULL and fall back to updated_at until their next recalculation.
+-- Helps correction detection scan (candles corrected recently):
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_candles_tf_updated ON market_candles (timeframe, updated_at);
+
 -- Check existing indexes first (\d market_candles). CONCURRENTLY cannot run inside a transaction.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_candles_sym_tf_start
     ON market_candles (stock_symbol, timeframe, candle_start DESC);
@@ -2621,6 +3847,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--as-of", help="--once/--calc: ISO time (naive = Asia/Kathmandu), default now")
     p.add_argument("--force", action="store_true", help="--once / --run: ignore the trading-day checks")
     p.add_argument("--recompute", action="store_true", help="--once: recalculate all symbols")
+    p.add_argument("--no-lock", action="store_true",
+                   help="--run/--once: do NOT take the PostgreSQL advisory lock (only if a pooler makes it unusable)")
     p.add_argument("--single-day", action="store_true", help="--run: today's session only, then exit (CI)")
     p.add_argument("--max-wait-minutes", type=float, default=MAX_WAIT_BEFORE_WAKE_MINUTES,
                    help="--run --single-day: exit at once when started more than this many minutes before the 10:25 "
@@ -2651,7 +3879,7 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             clock = SimulatedClock(start if start.tzinfo else start.replace(tzinfo=NPT))
         state_path = None if args.state_file.lower() == "none" else Path(args.state_file)
         return run_engine(single_day=args.single_day, force=args.force, clock=clock, state_path=state_path,
-                          max_wait_minutes=args.max_wait_minutes)
+                          max_wait_minutes=args.max_wait_minutes, use_lock=not args.no_lock)
 
     as_of = None
     if args.as_of:
@@ -2665,8 +3893,20 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             with SessionLocal() as session:
                 print_quality_report(session)
         elif args.once:
-            results = run_cycle(args.timeframe or list(TIMEFRAMES), as_of, force=args.force,
-                                recompute=args.recompute)
+            try:
+                lock = acquire_run_lock(not args.no_lock)
+            except LockBusy as exc:
+                logger.warning("LOCK %s: --once not run", exc)
+                return 0
+            try:
+                tfs = args.timeframe
+                if not tfs:
+                    SignalSession(single_day=True).resolve_timeframes()   # one daily alias, never both
+                    tfs = list(active_timeframes())
+                results = run_cycle(tfs, as_of, force=args.force, recompute=args.recompute, stale_only=True)
+            finally:
+                if lock is not None:
+                    lock.release()
             if any(r.failed_batches or r.calc_failures for r in results):
                 return 1
         elif args.verify_schema:
