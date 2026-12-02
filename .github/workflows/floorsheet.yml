@@ -1,30 +1,32 @@
-name: NEPSE Floorsheet Engine
+
+name: NEPSE Floorsheet and Homepage Engine
 
 on:
   schedule:
-    # 04:15 UTC = 10:00 NPT (UTC+5:45), every day. The engine itself waits (nothing opened) until 10:50:30, fetches the
-    # pre-open data at 10:52, starts continuous trading at 11:00, decides from the contract numbers whether today
-    # trades, finalizes after 15:00 and exits at ~15:05 NPT (09:20 UTC). The 10:00 start leaves ~50 min of slack for
-    # GitHub's usual schedule delay: a run that starts after 10:52 still works, but then it cannot capture the
-    # pre-open data and the day's first trades stay UNCLASSIFIED (daily candle written as 'estimated').
+    # 04:15 UTC = 10:00 NPT
     - cron: "15 4 * * *"
-  workflow_dispatch:        # manual "Run workflow" button. Started more than 60 min before 10:52 NPT (i.e. before
-                            # 09:52 NPT) the engine exits at once instead of idling (see --max-wait-minutes below).
 
-# Never run two engines at once; a late/duplicate run waits instead of killing the live one.
+  workflow_dispatch:
+
+# Prevent overlapping workflow runs.
+# Both scraper jobs inside one run can execute in parallel.
 concurrency:
   group: floorsheet-engine
   cancel-in-progress: false
 
 permissions:
   contents: read
-  actions: write            # lets the keep-alive step re-enable the schedule (and read this run's start time)
+  actions: write
 
 jobs:
+
+  # ==========================================================
+  # JOB 1: FLOORSHEET SCRAPER
+  # ==========================================================
   run-engine:
     runs-on: ubuntu-latest
-    environment: production   # must match the environment name; ENV_FILE is stored there
-    timeout-minutes: 345    # GitHub hard limit is 360; 10:00 -> 15:05 NPT is ~5h05m
+    environment: production
+    timeout-minutes: 345
 
     steps:
       - uses: actions/checkout@v4
@@ -42,9 +44,8 @@ jobs:
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
 
-      # First thing in the log: how was this run started, and what time is it in UTC and NPT?
-      # (Python log timestamps are LOCAL time = NPT only because TZ=Asia/Kathmandu is set on the run step.)
-      - name: Log run context (event, UTC and NPT)
+      # Log run context
+      - name: Log run context
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
@@ -52,17 +53,14 @@ jobs:
           started="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" --jq .run_started_at 2>/dev/null || true)"
           [ -n "$started" ] || started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "RUN_STARTED_AT=${started}" >> "$GITHUB_ENV"
-          echo "event            : ${GITHUB_EVENT_NAME} (cron: ${RUN_SCHEDULE_CRON:--})"
-          echo "run id / attempt : ${GITHUB_RUN_ID} / ${GITHUB_RUN_ATTEMPT}   actor: ${GITHUB_ACTOR}   ref: ${GITHUB_REF_NAME}"
-          echo "run_started_at   : ${started}"
-          echo "now (UTC)        : $(date -u '+%Y-%m-%d %H:%M:%S')"
-          echo "now (NPT)        : $(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M:%S')"
 
-      # Resume point if the job is cancelled / restarted mid-session (Postgres stays the source of truth).
-      # ONLY the verified single-file snapshot written by the engine is cached - never the live db / -wal / -shm
-      # (those are copied at different instants and mismatch -> "btreeInitPage() returns error code 11").
-      # New key prefix (snap-v2): the old floorsheet-db-* caches may hold inconsistent files and are never restored.
-      # An older snapshot without the session_type column is migrated automatically when it is opened.
+          echo "Event: ${GITHUB_EVENT_NAME}"
+          echo "Cron: ${RUN_SCHEDULE_CRON:--}"
+          echo "Run ID: ${GITHUB_RUN_ID}"
+          echo "UTC: $(date -u '+%Y-%m-%d %H:%M:%S')"
+          echo "NPT: $(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M:%S')"
+
+      # Restore SQLite snapshot
       - name: Restore local SQLite snapshot
         uses: actions/cache/restore@v4
         with:
@@ -70,19 +68,19 @@ jobs:
           key: floorsheet-snap-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: floorsheet-snap-v2-
 
-      # github mode: today's cycle only (pre-open fetch -> continuous 11:00-15:00 -> finalize -> release resources
-      # -> exit). The runner never has to live overnight.
+      # Run floorsheet scraper
       - name: Run floorsheet engine
         env:
           TZ: Asia/Kathmandu
           PYTHONUNBUFFERED: "1"
           RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
-          # First trading date on the 11:00 candle grid. Days before it are never rebuilt. Set it to today's date
-          # (YYYY-MM-DD) if you deploy before today's session ends and want today's candles on the new grid.
           FLOORSHEET_NEW_SCHEDULE_FROM: "2026-12-02"
-        run: python scripts/floorsheet_scrapper.py --mode github --max-wait-minutes 60
+        run: |
+          python scripts/floorsheet_scrapper.py \
+            --mode github \
+            --max-wait-minutes 60
 
-      # Gate for the cache: integrity_check on the snapshot file and no -wal/-shm/-journal next to it.
+      # Verify snapshot
       - name: Verify snapshot before caching
         id: snapshot
         if: always()
@@ -93,9 +91,10 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::no clean snapshot to cache; the previous cache entry stays the resume point"
+            echo "::warning::No clean snapshot to cache"
           fi
 
+      # Save SQLite snapshot
       - name: Save local SQLite snapshot
         if: always() && steps.snapshot.outputs.ok == 'true'
         uses: actions/cache/save@v4
@@ -103,7 +102,7 @@ jobs:
           path: scripts/cache/floorsheet_local.snapshot.db
           key: floorsheet-snap-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
-      # The runner is thrown away after the job: keep quarantined (corrupt) files as an artifact for debugging.
+      # Upload quarantined database files
       - name: Upload quarantined SQLite files
         if: always()
         uses: actions/upload-artifact@v4
@@ -113,13 +112,52 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # GitHub disables scheduled workflows after 60 days without repo activity; this keeps it alive.
+  # ==========================================================
+  # JOB 2: HOMEPAGE MARKET DATA SCRAPER
+  # Runs simultaneously with the floorsheet job.
+  # ==========================================================
+  run-homepage:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 345
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Write .env from secret
+        run: printf '%s\n' "$ENV_FILE" > .env
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+
+      # Run homepage scraper
+      - name: Run NEPSE homepage monitor
+        env:
+          TZ: Asia/Kathmandu
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/nepse_homepage_monitor.py
+
+  # ==========================================================
+  # JOB 3: KEEPALIVE
+  # Waits for both scraper jobs to finish.
+  # ==========================================================
   keepalive:
     runs-on: ubuntu-latest
-    needs: run-engine
+    needs: [run-engine, run-homepage]
     if: always()
+
     steps:
-      - name: Re-enable schedule
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/floorsheet.yml/enable"
+      - name: Re-enable scheduled workflow
+        run: |
+          gh api -X PUT \
+            "repos/${{ github.repository }}/actions/workflows/floorsheet.yml/enable"
         env:
           GH_TOKEN: ${{ github.token }}
