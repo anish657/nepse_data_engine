@@ -1,0 +1,26 @@
+{
+  "kind": "navigation",
+  "detail": "url='chrome-error://chromewebdata/' title='www.nepalstock.com.np' ready_state='complete' index_present=False body='This site can’t be reached The webpage at https://www.nepalstock.com.np/ might be temporarily down or it may have moved permanently to a new web address. ERR_HTTP2_PROTOCOL_ERROR'",
+  "captured_at": "2026-12-03T13:51:02.291886+05:45",
+  "probe": {
+    "body_text": "This site can’t be reached\n\nThe webpage at https://www.nepalstock.com.np/ might be temporarily down or it may have moved permanently to a new web address.\n\nERR_HTTP2_PROTOCOL_ERROR",
+    "index_present": false,
+    "index_text": null,
+    "ready_state": "complete",
+    "title": "www.nepalstock.com.np",
+    "url": "chrome-error://chromewebdata/"
+  },
+  "current_url": "https://www.nepalstock.com.np/",
+  "title": "www.nepalstock.com.np",
+  "ready_state": "complete",
+  "body_inner_text": "This site can’t be reached\n\nThe webpage at https://www.nepalstock.com.np/ might be temporarily down or it may have moved permanently to a new web address.\n\nERR_HTTP2_PROTOCOL_ERROR",
+  "console": [],
+  "network": [
+    {
+      "event": "loadingFailed",
+      "error": "net::ERR_HTTP2_PROTOCOL_ERROR",
+      "blocked": null,
+      "type": "Document"
+    }
+  ]
+}
