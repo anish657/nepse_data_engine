@@ -54,7 +54,8 @@ EXPECTED_HOST = "nepalstock.com.np"
 NPT = ZoneInfo("Asia/Kathmandu")
 
 # NEPSE trades Sunday-Thursday. Python weekday(): Mon=0 ... Sun=6.
-TRADING_WEEKDAYS = frozenset({6, 0, 1, 2, 3})
+# NEPSE trades Sunday–Friday. Saturday is the weekly holiday.
+TRADING_WEEKDAYS = frozenset({6, 0, 1, 2, 3, 4})
 SESSION_START = dt_time(10, 52)  # begin before the pre-open publication window
 SESSION_END = dt_time(15, 5)     # allow final post-close homepage update
 
