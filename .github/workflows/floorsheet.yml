@@ -1,4 +1,3 @@
-
 name: NEPSE Floorsheet and Homepage Engine
 
 on:
@@ -7,9 +6,18 @@ on:
     - cron: "15 4 * * *"
 
   workflow_dispatch:
+    # Optional, for testing. Empty = the normal arguments used by the scheduled run.
+    inputs:
+      floorsheet_args:
+        description: "Replace the scraper arguments (default: --mode github --max-wait-minutes 60). Test: --once --force --no-db"
+        required: false
+        default: ""
+      monitor_args:
+        description: "Replace the monitor arguments (default: --exit-when-closed). Test: --once"
+        required: false
+        default: ""
 
 # Prevent overlapping workflow runs.
-# Both scraper jobs inside one run can execute in parallel.
 concurrency:
   group: floorsheet-engine
   cancel-in-progress: false
@@ -21,7 +29,10 @@ permissions:
 jobs:
 
   # ==========================================================
-  # JOB 1: FLOORSHEET SCRAPER
+  # JOB 1: BOTH SERVICES ON ONE RUNNER
+  #   scripts/main.py starts two separate worker processes:
+  #     - scripts/floorsheet_scrapper.py
+  #     - scripts/nepse_homepage_monitor.py
   # ==========================================================
   run-engine:
     runs-on: ubuntu-latest
@@ -68,17 +79,21 @@ jobs:
           key: floorsheet-snap-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: floorsheet-snap-v2-
 
-      # Run floorsheet scraper
-      - name: Run floorsheet engine
+      # Run both services (floorsheet scraper + homepage monitor)
+      - name: Run floorsheet engine + homepage monitor
         env:
           TZ: Asia/Kathmandu
           PYTHONUNBUFFERED: "1"
           RUN_SCHEDULE_CRON: ${{ github.event.schedule }}
           FLOORSHEET_NEW_SCHEDULE_FROM: "2026-12-02"
-        run: |
-          python scripts/floorsheet_scrapper.py \
-            --mode github \
-            --max-wait-minutes 60
+          # Same arguments as the two old jobs, except the monitor now gets --exit-when-closed
+          # (see notes: without it the monitor slept overnight until the job timeout).
+          FLOORSHEET_ARGS: ${{ inputs.floorsheet_args || '--mode github --max-wait-minutes 60' }}
+          MONITOR_ARGS: ${{ inputs.monitor_args || '--exit-when-closed' }}
+          # Mirrors the scraper's --max-wait-minutes 60: a manual run started far before 10:52 NPT
+          # must not keep the runner waiting for the monitor either.
+          MONITOR_MAX_WAIT_MINUTES: "60"
+        run: python scripts/main.py
 
       # Verify snapshot
       - name: Verify snapshot before caching
@@ -113,45 +128,12 @@ jobs:
           retention-days: 14
 
   # ==========================================================
-  # JOB 2: HOMEPAGE MARKET DATA SCRAPER
-  # Runs simultaneously with the floorsheet job.
-  # ==========================================================
-  run-homepage:
-    runs-on: ubuntu-latest
-    environment: production
-    timeout-minutes: 345
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Write .env from secret
-        run: printf '%s\n' "$ENV_FILE" > .env
-        env:
-          ENV_FILE: ${{ secrets.ENV_FILE }}
-
-      # Run homepage scraper
-      - name: Run NEPSE homepage monitor
-        env:
-          TZ: Asia/Kathmandu
-          PYTHONUNBUFFERED: "1"
-        run: |
-          python scripts/nepse_homepage_monitor.py
-
-  # ==========================================================
-  # JOB 3: KEEPALIVE
-  # Waits for both scraper jobs to finish.
+  # JOB 2: KEEPALIVE
+  # Waits for the engine job to finish.
   # ==========================================================
   keepalive:
     runs-on: ubuntu-latest
-    needs: [run-engine, run-homepage]
+    needs: [run-engine]
     if: always()
 
     steps:

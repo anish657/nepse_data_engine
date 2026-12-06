@@ -28,26 +28,8 @@ SQLite file, and pushes PostgreSQL tables (create them with market_tables.sql fi
                      HIGHEST contract number (the execution sequence), never the last row a page returned. Whole-day
                      figures (pre-open included), like market_snapshot. See Engine._previous_for for the
                      source-of-truth hierarchy and Engine.finalize_day for finalization.
-  * market_candles   OHLCV bars for 15m, 1h and 1d of the CONTINUOUS session ONLY (the 1d bar = 11:00-15:00).
-                     Pre-open trades never enter a regular candle: every candle query filters session_type = 'CONTINUOUS'.
-                     Each bar is written once when its window closes; 1d is written after the
-                     15:03 cutoff. A window is marked closed ONLY after its candles were committed to
-                     PostgreSQL. 15m / 1h windows that were NOT watched live (late start, outage, missed
-                     cycles) are never skipped and never closed without data: the recovery path rebuilds
-                     them from the stored trades' observation intervals (see "Candle recovery" below).
-                     The 1d bar uses all CONTINUOUS trades of the day. A flat candle (volume 0) is written
-                     for a symbol without a trade in the window (its price never comes from a pre-open trade).
-                     Every candle carries candle_status (live | recovered | estimated), is_estimated and
-                     source_trade_count. 1m / 5m are not produced.
-                     candle_start is stored in UTC; every session calculation uses Asia/Kathmandu.
   * pre-open record  the PRE_OPEN rows stay in the local SQLite `trades` table (LocalStore.preopen_summary); no
                      PostgreSQL table is added for them.
-
-Candle grid (NPT) - anchored at the 11:00 continuous open
-  - 15m: 11:00-11:15, 11:15-11:30, ... 14:45-15:00 (16 windows).
-  - 1h : 11:00-12:00, 12:00-13:00, 13:00-14:00, 14:00-15:00 (4 windows).
-  - 1d : 11:00-15:00.
-  Days before NEW_SCHEDULE_FROM were built on the old 10:45 grid (no session_type) and are never rebuilt on this one.
 
 Session classification (the floorsheet has NO trade time and NO session field - see classify_session)
   - first seen by a scrape read before 11:00                          -> PRE_OPEN
@@ -56,57 +38,29 @@ Session classification (the floorsheet has NO trade time and NO session field - 
     treats the contract number as the execution sequence)
   - no publication evidence: CONTINUOUS only for a contract number above everything stored, seen after a good
     scrape at/after 11:00 (a late-published pre-open batch has LOWER numbers, so it is never taken for continuous)
-  - everything else -> UNCLASSIFIED = unknown. Kept in the daily snapshot, excluded from regular candles, affected
-    windows / the 1d candle are written as 'estimated'. NULL session_type (rows stored before this schema change) is
-    treated like UNCLASSIFIED.
+  - everything else -> UNCLASSIFIED = unknown. Kept in the daily snapshot. NULL session_type (rows stored before this
+    schema change) is treated like UNCLASSIFIED.
   Limitation: a start after 11:00 without a pre-open snapshot, or a pre-open publication later than 11:00, leaves the
-  affected trades UNCLASSIFIED (never guessed), so the continuous 1d candle is a lower bound on such days.
-
-Candle scheduling policy (fixed boundaries, never the start time)
-  - Windows are fixed clock windows of the continuous session (NPT): 15m 11:00, 11:15 ... 14:45; 1h 11:00 ... 14:00.
-  - A candle is generated ONLY for a window observed from its first to its last second. A late start / restart skips
-    the window in progress and every earlier one (state 'skipped', no candle, no flat candle, no estimate); the first
-    complete candle is the next window (first_observable_window / unobserved_windows). Scraping, the daily snapshot
-    and the 1d candle are not affected: the engine keeps scraping every minute while it waits for that boundary.
-  - Gaps: only a gap that spans a window boundary costs the windows around it; a gap inside one window does not.
-  - A window whose PostgreSQL write failed WAS observed: it is retried, never skipped. Existing candles are never
-    overwritten by a skip (a skip writes nothing). RECOVER_UNOBSERVED_WINDOWS = True restores the old rebuild.
-
-Candle recovery (missing / partial windows) - used for windows with a failed write, for unclassified trades, and
-for unobserved windows only when RECOVER_UNOBSERVED_WINDOWS is True
-  - A floorsheet has no trade time. Every stored trade therefore keeps an OBSERVATION INTERVAL
-    [seen_since, seen_at]: the previous good scrape and the scrape that first saw it. A trade whose interval lies
-    inside one window belongs to that window. A trade whose interval spans several windows (scrapes were missed)
-    is AMBIGUOUS and is never put into any window's OHLCV.
-  - Per symbol and window: trades only inside the window and no ambiguous ones -> exact candle ('live' when
-    written on time, 'recovered' when written late); inside trades plus ambiguous ones -> 'estimated' (built from
-    the inside trades only, a lower bound); only ambiguous trades -> no candle, the window is recorded as
-    'incomplete' with the reason (retried when new source data arrives); neither -> flat candle.
-  - Windows are reconciled against PostgreSQL at startup (settle_old_days), once per cycle (close_windows, only
-    for windows not closed yet) and at the end of the session (finish -> reconcile_candles, retried on DB errors).
-  - candle writes are UPSERTs on (stock_symbol, timeframe, candle_start); an estimated candle can never overwrite
-    an exact one. Needs sql/market_candles_recovery_metadata.sql (the engine also runs it, idempotently).
+  affected trades UNCLASSIFIED (never guessed).
 
 Run (venv active, common/db.py available for Postgres):
 
     python floorsheet_engine.py                      # persistent mode: a daily loop, sleeps through the nights
     python floorsheet_engine.py --mode github        # today's cycle, finalize, release, exit (same as --single-day)
     python floorsheet_engine.py --no-db              # scrape + local store only
-    python floorsheet_engine.py --timeframes 15m,1h  # only these candle timeframes
     python floorsheet_engine.py --once --force --no-db   # one test cycle, any time
-    FLOORSHEET_NEW_SCHEDULE_FROM=2026-12-01 ...      # first trading date on the 11:00 grid (default 2026-12-02)
+    FLOORSHEET_NEW_SCHEDULE_FROM=2026-12-01 ...      # first trading date that carries a session_type (default 2026-12-02)
 
 Daily lifecycle (one cycle, any start time)
   - Before 10:52:    sleeps (interruptible, no busy loop) holding NOTHING: no SQLite, PostgreSQL or Chrome. Resources are
                      opened RESOURCE_LEAD_SECONDS (90s) before 10:52, startup recovery runs, Chrome starts 60s before,
                      the pre-open fetch runs at 10:52 and the engine idles until 11:00.
   - 10:52-11:00:     pre-open fetch at once (stored rows are never duplicated), idle until 11:00.
-  - 11:00-15:05:     market-day check, then the regular loop. A 15m / 1h window that was not observed from its start to
-                     its end (late start, restart, a gap across a boundary) is SKIPPED: it never gets a candle.
+  - 11:00-15:05:     market-day check, then the regular loop (a new scrape every minute).
   - after 15:05:     one catch-up scrape + completeness check + finalization.
   - After finalization / a confirmed no-trading day: complete PostgreSQL sync, WAL checkpoint + verified snapshot, close
-    SQLite, PostgreSQL and Chrome, clear in-memory caches (release_resources). Durable data (trades, candles, window
-    state, recovery metadata, pending sync) stays in SQLite. The next cycle reopens everything.
+    SQLite, PostgreSQL and Chrome, clear in-memory caches (release_resources). Durable data (trades, recovery
+    metadata, pending sync) stays in SQLite. The next cycle reopens everything.
   - The cycle is marked done (meta cycle_done:<date>) only when synchronization completed; a rerun the same day
     skips it, an incomplete one is retried.
   - SIGINT / SIGTERM: sleeps wake at once, the local store is checkpointed + snapshotted, everything is released.
@@ -141,18 +95,26 @@ Behaviour
   - Data finished (no new rows)? Re-check after 3s, 5s, 8s, then 1 minute. Still nothing ->
     the browser is restarted and scraping resumes from the stored contracts / SN.
   - Any failure: 3 attempts with 2s / 4s / 8s backoff (browser restarted), then the cycle is
-    skipped and the loop goes on. A failed cycle never touches market_snapshot / market_candles.
+    skipped and the loop goes on. A failed cycle never touches market_snapshot.
   - Postgres down? Data stays in SQLite flagged unsynced and is pushed on a later cycle.
   - Started after 15:05 on a trading day? One catch-up scrape reads the full floorsheet, then the
-    1d candle and snapshot are written. Started late in the session? Same, from the first scrape.
+    daily snapshot / prices are written. Started late in the session? Same, from the first scrape.
   - After 15:05 NPT a completeness check re-reads the whole floorsheet, logs a WARNING for every
-    trade the local store was missing (and stores it), then the last windows are finalized.
+    trade the local store was missing (and stores it), then the day is finalized.
   - Browser restarts log the contract no. / SN the scrape resumes after.
-  - Cycles run at hh:mm:03 every minute, so a scrape (and the candle write) happens ~3s after every
-    15m / 1h boundary; that first scrape's new trades are stamped into the window that just closed.
+  - Smart resume of deep walks (RESUME_SKIP_ENABLED, --no-resume-skip): the floorsheet lists the NEWEST trade first, so
+    a walk that must go beyond the first pages (an ordering anomaly forced a full walk, see _walk_once) re-reads
+    pages the store already holds. When the day has stored contracts AND a valid persistent checkpoint
+    (meta resume_ckpt:<date>, written only after a walk that reached the final page was persisted), the walk reads the
+    top pages as before, then jumps FORWARD to  max(1, estimated_last_page - 10)  (only when the estimate is above
+    15) and continues page by page to the final page. The estimate is ceil(known contracts / page size). Skipped pages
+    are accounted for by COUNT: stored + newly read contracts must equal the rows the site lists
+    ((final page - 1) * page size + rows on the final page); otherwise (or on any navigation / SN / numbering
+    problem) the walk is repeated as a normal full walk from page 1. verify_day() always does full walks.
+  - Cycles run at hh:mm:03 every minute.
   - Structured events (grep EVENT=): ENGINE_STARTED CURRENT_TIME_CHECK WAITING_FOR_PREOPEN_DATA PREOPEN_DATA_CHECK
     PREOPEN_DATA_AVAILABLE PREOPEN_DATA_STORED PREOPEN_DATA_DELAYED WAITING_FOR_CONTINUOUS_SESSION
-    CONTINUOUS_SESSION_STARTED SCRAPING WINDOW_CLOSED MISSED_WINDOW_DETECTED RECOVERY_STARTED RECOVERY_COMPLETED
+    CONTINUOUS_SESSION_STARTED SCRAPING RECOVERY_STARTED RECOVERY_COMPLETED
     FINALIZING_SESSION DATABASE_SYNC_STARTED DATABASE_SYNC_COMPLETED NO_TRADING_CONFIRMED RESOURCES_RELEASED
     SLEEPING_UNTIL_NEXT_DAY ENGINE_SHUTDOWN.
 
@@ -193,7 +155,7 @@ from selenium.common.exceptions import (
     TimeoutException,
     StaleElementReferenceException,
 )
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
 
 log = logging.getLogger("floorsheet")
 
@@ -224,32 +186,18 @@ WARM_FULL_RELOAD_EVERY = 30      # safety net: full reload after this many warm 
 
 # Schedule (NPT)
 POLL_SECONDS = 60
-SCRAPE_SECOND = 3                # cycles are aligned to hh:mm:03, so a scrape runs ~3s after every 15m / 1h boundary
+SCRAPE_SECOND = 3                # cycles are aligned to hh:mm:03
 MIN_CYCLE_GAP_SECONDS = 10       # never start two cycles closer than this when aligning
-BOUNDARY_SLACK_SECONDS = 20      # first scrape within this long after a 15m boundary belongs to the window that just closed
 START_BROWSER_BEFORE_OPEN_SECONDS = 60
 RESOURCE_LEAD_SECONDS = 90       # resources (SQLite, PostgreSQL, Chrome) are opened this long before they are needed
 SLEEP_CHUNK_SECONDS = 30         # interruptible sleeps wake at least this often (signals / date change)
 CLOSE_AT_HOUR, CLOSE_AT_MINUTE = 15, 5         # process exits here
-FINAL_WINDOWS_CLOSE_HOUR, FINAL_WINDOWS_CLOSE_MINUTE = 15, 3   # last windows close after 2+ post-close scrapes
 
 # Recovery
 IDLE_WAITS_SECONDS = (3, 5, 8)      # no new rows: re-check after 3s, 5s, 8s ...
 IDLE_FINAL_WAIT_SECONDS = 60        # ... then 1 minute; still nothing -> restart the browser and resume
 STALE_BANNER_SECONDS = 300          # warn when the page "As of" time is older than this
 CYCLE_BACKOFF_SECONDS = (2, 4, 8)   # 3 attempts per cycle
-GAP_SECONDS = 240                   # (legacy; gap detection is boundary based now - see unobserved_windows)
-# A 15m / 1h window that was NOT observed from its first to its last second (late start, restart, missed scrapes
-# across a boundary) gets NO candle: it is recorded as 'skipped' and the next fully observed window is the first one
-# written. True restores the previous behaviour for such windows (rebuild them through recover_window as
-# recovered / estimated / flat candles). Windows with a failed PostgreSQL write are NOT affected: they were observed
-# and are always retried.
-RECOVER_UNOBSERVED_WINDOWS = False
-LIVE_WRITE_GRACE_SECONDS = 120      # a window written later than this after its due time is 'recovered', not 'live'
-RECONCILE_RETRY_WAITS_SECONDS = (2, 5, 10)   # end-of-session reconciliation retries after PostgreSQL errors
-
-# market_candles.candle_status values
-STATUS_LIVE, STATUS_RECOVERED, STATUS_ESTIMATED = "live", "recovered", "estimated"
 
 # Local storage
 LOCAL_DB_PATH = Path(__file__).with_name("floorsheet_local.db")
@@ -271,16 +219,22 @@ PREOPEN_MAX_ATTEMPTS = 40                      # hard cap of checks, whatever th
 PREOPEN_LOG_EVERY = 4                          # log every n-th "still delayed" check (no log spam)
 
 # Postgres
-PREVIOUS_CLOSE_LOOKBACK_DAYS = 10  # _PREVIOUS_CLOSES only looks this far back (raise it across long holidays)
 BULK_PAGE_SIZE = 1000              # rows per INSERT statement
 
 # Scan validation (ScanValidator) and the post-close reconciliation
 REPEATED_PAGE_OVERLAP = 0.9        # a page sharing >= this share of its contracts with the page before it is a repeated page
 FINAL_VERIFY_ATTEMPTS = 3          # full scans tried after the close to get one that is verified (As-of stable)
 
+# Smart resume of deep walks (ResumePlan / _walk_once / SeleniumPager.goto_page). Environment FLOORSHEET_RESUME_SKIP=0
+# or --no-resume-skip turns it off: every deep walk then reads every page from page 1, exactly as before.
+RESUME_SKIP_ENABLED = os.environ.get("FLOORSHEET_RESUME_SKIP", "1").strip().lower() not in ("0", "false", "no", "off")
+RESUME_MIN_LAST_PAGE = 15          # the jump is used only when the estimated last page is ABOVE this
+RESUME_OVERLAP_PAGES = 10          # start this many pages before the estimated last page (overlap buffer)
+RESUME_CHECKPOINT_VERSION = 1
+
 
 # ==============================================================
-# 2. TIME, CALENDAR & WINDOWS
+# 2. TIME & CALENDAR
 # ==============================================================
 
 NPT = ZoneInfo("Asia/Kathmandu")  # UTC+05:45
@@ -293,14 +247,10 @@ PREOPEN_FETCH = dtime(10, 52)        # pre-open transactions show up on the floo
 # whether or not pre-open data was found (it must never be blocked by a delayed publication).
 PREOPEN_DEADLINE = dtime.fromisoformat(os.environ.get("FLOORSHEET_PREOPEN_DEADLINE", "11:00"))
 PREOPEN_FINAL_CHECK_SECONDS = 20     # one more pre-open scrape this long before the open (late additions stay PRE_OPEN)
-MARKET_OPEN = dtime(11, 0)           # CONTINUOUS trading starts; the regular 15m / 1h / 1d candle grid is anchored here
+MARKET_OPEN = dtime(11, 0)           # CONTINUOUS trading starts
 MARKET_CLOSE = dtime(15, 0)
-FIRST_HOUR_END = dtime(12, 0)        # first 1h candle = MARKET_OPEN-FIRST_HOUR_END (60 min): the four hours 11-12 ... 14-15
-SESSION_MINUTES = 240                # 11:00 -> 15:00; also the length of the 1d window
-# First trading date whose candles use the 11:00 grid and whose trades carry a session_type. Earlier days were
-# built on the 10:45 grid (no session_type) and are never rebuilt: every candle path skips them, so no flat / empty
-# candle is ever written for them. Override with FLOORSHEET_NEW_SCHEDULE_FROM=YYYY-MM-DD (e.g. today's date to
-# have today rebuilt on the new grid).
+# First trading date whose trades carry a session_type (PRE_OPEN / CONTINUOUS / UNCLASSIFIED). Earlier days keep
+# session_type NULL and are never classified. Override with FLOORSHEET_NEW_SCHEDULE_FROM=YYYY-MM-DD.
 NEW_SCHEDULE_FROM = date.fromisoformat(os.environ.get("FLOORSHEET_NEW_SCHEDULE_FROM", "2026-12-02"))
 # No weekday / holiday calendar: the contract numbers on the floorsheet say whether today trades. If the page
 # still lists only earlier days at this time and nothing of today is stored, there is no session today.
@@ -310,21 +260,6 @@ NO_TRADE_DECISION = dtime(11, 5)
 
 SESSION_PRE_OPEN, SESSION_CONTINUOUS, SESSION_UNCLASSIFIED = "PRE_OPEN", "CONTINUOUS", "UNCLASSIFIED"
 CONFIRM_RETRY_WAITS_SECONDS = (5, 10, 20)   # market-day check found nothing / failed -> re-check (5s / 10s / 20s)
-
-# (name, minutes, trades column). 'bucket1d' is not a real column: the 1d window is the whole trade_date.
-ALL_TIMEFRAMES = (("15m", 15, "bucket15"), ("1h", 60, "bucket60"), ("1d", SESSION_MINUTES, "bucket1d"))
-TIMEFRAMES = ALL_TIMEFRAMES      # setting; --timeframes narrows it
-
-
-def parse_timeframes(arg: str) -> tuple[tuple[str, int, str], ...]:
-    """'15m,1h' -> the matching ALL_TIMEFRAMES entries. Unknown names are rejected."""
-    by_name = {t[0]: t for t in ALL_TIMEFRAMES}
-    names = [n.strip().lower() for n in arg.split(",") if n.strip()]
-    unknown = [n for n in names if n not in by_name]
-    if unknown or not names:
-        raise ValueError(f"unknown timeframe(s) {unknown or arg!r}; choose from {', '.join(by_name)}")
-    return tuple(by_name[n] for n in dict.fromkeys(names))
-
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -472,8 +407,8 @@ def classify_session(loaded_at: datetime, prior_ok: datetime | None, preopen_evi
          contract number ABOVE everything stored so far (`newest_ord`) -> CONTINUOUS (a strictly newer trade in an
          already-running continuous session). A late-published pre-open batch has LOWER numbers than the continuous
          trades already stored, so it is never taken for continuous trading.
-      6. everything else -> UNCLASSIFIED: honest 'unknown'. It never enters a regular candle (see Engine / LocalStore).
-    Rules 2-5 rely on the assumption the engine already uses for OHLC: the contract number is the execution sequence.
+      6. everything else -> UNCLASSIFIED: honest 'unknown'.
+    Rules 2-5 rely on the assumption the engine already uses everywhere: the contract number is the execution sequence.
     Rows stored before sessions existed keep session_type NULL and are treated like UNCLASSIFIED."""
     loaded_at = loaded_at.astimezone(NPT)
     open_dt = at(loaded_at.date(), MARKET_OPEN)
@@ -523,113 +458,10 @@ def interruptible_sleep(seconds: float) -> None:
         raise KeyboardInterrupt("shutdown requested")
 
 
-def bucket_start(dt: datetime, minutes: int) -> datetime:
-    """Start of the window containing dt, on the 11:00 grid (NPT).
-
-    15 -> 11:00, 11:15, ... 14:45 (16 windows).  60 -> 11:00, 12:00, 13:00, 14:00 (4 windows).
-    Any other length (the 1d window) -> the session open. Times outside the continuous session are clamped into the
-    first / last window of that day: that is how a PRE-OPEN row still gets a (meaningless) bucket label - it is never
-    read through that label, every candle query filters session_type = CONTINUOUS."""
-    dt = dt.astimezone(NPT)
-    open_dt = at(dt.date(), MARKET_OPEN)
-    close_dt = at(dt.date(), MARKET_CLOSE)
-    t = min(max(dt, open_dt), close_dt - timedelta(seconds=1))
-    if minutes == 60:
-        first_end = at(dt.date(), FIRST_HOUR_END)
-        if t < first_end:
-            return open_dt                  # first hour 11:00-12:00
-        return first_end + timedelta(hours=int((t - first_end).total_seconds() // 3600))
-    if minutes == 15:
-        return open_dt + timedelta(minutes=int((t - open_dt).total_seconds() // 900) * 15)
-    return open_dt
-
-
-def window_schedule(day: date, minutes: int) -> list[tuple[datetime, datetime]]:
-    """(start, end) of every window of the CONTINUOUS session of a trading day, NPT. 15m: 16 windows 11:00-15:00.
-    1h: 4 windows (11-12, 12-13, 13-14, 14-15). 1d: 11:00-15:00. Pre-open (10:30-10:45) has no window here."""
-    open_dt, close_dt = at(day, MARKET_OPEN), at(day, MARKET_CLOSE)
-    if minutes == 15:
-        return [(open_dt + timedelta(minutes=15 * i), open_dt + timedelta(minutes=15 * (i + 1)))
-                for i in range(SESSION_MINUTES // 15)]
-    if minutes == 60:
-        first_end = at(day, FIRST_HOUR_END)
-        hours = int((close_dt - first_end).total_seconds() // 3600)
-        return [(open_dt, first_end)] + [(first_end + timedelta(hours=i), first_end + timedelta(hours=i + 1))
-                                         for i in range(hours)]
-    if minutes == SESSION_MINUTES:
-        return [(open_dt, close_dt)]
-    raise ValueError(f"no window grid for {minutes} minutes")
-
-
-def window_end(start: datetime, minutes: int) -> datetime:
-    """End of the scheduled window that starts at `start` (NPT)."""
-    for s, e in window_schedule(start.astimezone(NPT).date(), minutes):
-        if s == start:
-            return e
-    raise ValueError(f"{start} is not a window start of the {minutes}-minute grid")
-
-
-def first_observable_window(day: date, minutes: int, observing_from: datetime) -> tuple[datetime, datetime] | None:
-    """First window of `day` that can be a complete candle when observation starts at `observing_from` (the first
-    good scrape, NOT the process start): the first one whose START is not earlier than observing_from minus
-    BOUNDARY_SLACK_SECONDS. The grid never moves with the start time - only the choice of window does.
-      13:47 -> 15m 14:00-14:15, 1h 14:00-15:00     14:10 -> 15m 14:15-14:30, 1h None (the session ends at 15:00)
-      12:00:03 -> 15m 12:00-12:15 (a scrape right after the boundary joins that window)
-    None = no complete window is left today."""
-    cutoff = observing_from.astimezone(NPT) - timedelta(seconds=BOUNDARY_SLACK_SECONDS)
-    for start, end in window_schedule(day, minutes):
-        if start >= cutoff:
-            return start, end
-    return None
-
-
-def unobserved_windows(day: date, minutes: int, last_ok: datetime | None,
-                       now: datetime) -> list[tuple[datetime, datetime]]:
-    """Windows of `day` (one timeframe) whose candle must NOT be written because their trades cannot be attributed
-    with certainty, given the scrape just read at `now` and the previous good scrape of the same day (`last_ok`;
-    None = the first scrape of the day, i.e. a fresh / late start). Pure function, no I/O.
-
-      * fresh start: nothing before `now` was observed -> every window that STARTED earlier than now - slack
-        (the one in progress included). A scrape within BOUNDARY_SLACK_SECONDS after a boundary joins the window
-        that starts there (boundary_stamp puts the trades it finds into the window that just closed).
-      * after a gap: only when a window boundary lies inside the blind span (last_ok, now - slack). The trades
-        found now would be stamped into one window although they happened on both sides of the boundary: the
-        window that ends there and the one that starts there are both unobserved (and every window in between).
-        A gap that stays inside ONE window loses nothing: every trade found afterwards belongs to it.
-      * a normal cycle (scrapes at hh:mm:03, a boundary right before the scrape) never flags anything."""
-    slack = timedelta(seconds=BOUNDARY_SLACK_SECONDS)
-    now = now.astimezone(NPT)
-    horizon = now - slack
-    sched = window_schedule(day, minutes)
-    if last_ok is None:
-        return [(s, e) for s, e in sched if s < horizon]
-    ref = max(last_ok.astimezone(NPT), at(day, MARKET_OPEN))
-    if horizon <= ref or not any(ref < b < horizon for s, e in sched for b in (s, e)):
-        return []
-    return [(s, e) for s, e in sched if s < horizon and e > ref]
-
-
 def next_session_start(now: datetime) -> datetime:
     """Tomorrow's first slot: the pre-open fetch (10:52). Every calendar day is a candidate: a day without trades is
     found out from the contract numbers inside run_session and costs one short wake-up."""
     return at(now.date() + timedelta(days=1), PREOPEN_FETCH)
-
-
-def boundary_stamp(loaded_at: datetime, last_ok: datetime | None) -> datetime:
-    """Time stamped on the NEW trades of a scrape. A floorsheet has no trade time, so a trade is stamped
-    with the scrape time - except for the first scrape right after a 15m boundary: its new trades
-    happened (almost all) in the minute BEFORE the boundary, so they are stamped 1s before it and land
-    in the window that just closed. (The 11:00 open itself is no boundary: no continuous window precedes it.)"""
-    open_dt = at(loaded_at.date(), MARKET_OPEN)
-    k = int((loaded_at - open_dt).total_seconds() // 900)
-    if k < 1 or k > SESSION_MINUTES // 15:
-        return loaded_at
-    boundary = open_dt + timedelta(minutes=15 * k)
-    if (loaded_at - boundary).total_seconds() > BOUNDARY_SLACK_SECONDS:
-        return loaded_at
-    if last_ok is not None and last_ok >= boundary:
-        return loaded_at                # not the first scrape after the boundary
-    return boundary - timedelta(seconds=1)
 
 
 def next_cycle_slot(started: datetime) -> datetime:
@@ -667,6 +499,8 @@ class PageStat:
     asc_steps: int                        # adjacent row pairs with a rising contract number
     sn_first: int | None
     sn_last: int | None
+    known: int = 0                        # contracts of this page that were already stored / known
+    new: int = 0                          # contracts of this page that were not stored yet
 
     @property
     def direction(self) -> str:
@@ -697,6 +531,12 @@ class ScanReport:
     asof_end: datetime | None = None
     asof_changed: bool = False            # inside THIS walk (not between two cycles)
     sn_mode: str = "unknown"              # 'global' (SN runs across pages), 'per_page' or 'unknown'
+    pages_scanned: int = 0                # pages actually read (less than `pages` when a resume skipped some)
+    site_rows: int | None = None          # rows the site lists, from the final page: (pages - 1) * size + rows on it
+    resume: str = "off"                   # off | not_applicable | skipped_pages | full_after_fallback
+    resume_last_page: int | None = None   # estimated last successfully scraped page the plan was built on
+    resume_start_page: int | None = None  # page the walk jumped to
+    resume_skipped_pages: int = 0
     page_stats: list[PageStat] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)    # need attention
     notes: list[str] = field(default_factory=list)       # expected in live trading
@@ -708,6 +548,8 @@ class ScanReport:
                 f"transition_errors={len(self.transition_errors)} unordered_pages={len(self.non_monotonic_pages)} "
                 f"flips={self.direction_flips} invalid={self.invalid_contracts} "
                 f"final_page={'yes' if self.final_page_reached else 'no'} sn={self.sn_mode} "
+                f"scanned={self.pages_scanned} resume={self.resume}"
+                f"{f'(start={self.resume_start_page},skipped={self.resume_skipped_pages})' if self.resume_start_page else ''} "
                 f"as-of {self.asof_start} -> {self.asof_end}")
 
 
@@ -745,100 +587,6 @@ class ScrapeResult:
     report: ScanReport | None = None   # validation report of the walk (None when no walk happened)
 
 
-class CandleSchemaError(RuntimeError):
-    """market_candles lacks the recovery metadata columns and they could not be added. Fatal on purpose: writing
-    candles without candle_status / is_estimated would silently hide which candles are estimated."""
-
-
-@dataclass(frozen=True)
-class TradeInterval:
-    """One stored trade with its observation interval: it happened between `lo` (previous good scrape) and `hi`
-    (the scrape that first saw it, or 1s before a 15m boundary - see boundary_stamp). Contract number `ord` is the
-    execution sequence."""
-    symbol: str
-    ord: int
-    rate_c: int
-    qty: int
-    amount_c: int
-    lo: datetime
-    hi: datetime
-    session: str = SESSION_CONTINUOUS     # PRE_OPEN rows never become intervals; UNCLASSIFIED ones are ambiguous by design
-
-
-@dataclass
-class RecoveryResult:
-    rows: list[dict] = field(default_factory=list)
-    exact: set[str] = field(default_factory=set)         # only inside trades (nothing ambiguous overlaps)
-    estimated: set[str] = field(default_factory=set)     # inside trades + ambiguous ones overlap: lower bound
-    flat: set[str] = field(default_factory=set)          # no trade overlaps the window
-    unresolved: set[str] = field(default_factory=set)    # only ambiguous trades: cannot be attributed, NO candle
-    n_inside: int = 0
-    n_ambiguous: int = 0
-
-    @property
-    def category(self) -> str:
-        """complete = every symbol resolved; partial = some resolved, some not; insufficient = nothing writable."""
-        if not self.unresolved:
-            return "complete" if self.rows else "insufficient"
-        return "partial" if self.rows else "insufficient"
-
-
-@dataclass
-class WriteResult:
-    outcome: str                  # closed | incomplete | pending | failed | skipped
-    status: str | None = None     # worst candle_status written: estimated > recovered > live
-    written: int = 0
-    estimated_rows: int = 0
-    unresolved: int = 0
-    reason: str = ""
-
-
-@dataclass
-class ReconcileSummary:
-    """Counts of one reconciliation / close pass. Every expected window lands in exactly one bucket."""
-    reason: str
-    expected: int = 0
-    present: int = 0              # already in PostgreSQL when checked
-    missing: int = 0              # absent from PostgreSQL when checked
-    live: int = 0
-    recovered: int = 0
-    estimated: int = 0
-    adopted: int = 0              # present in PostgreSQL, written before the state table existed
-    incomplete: int = 0           # some symbols written, some cannot be attributed (reason recorded)
-    pending: int = 0              # nothing written; reason recorded; retried when source data changes
-    write_failures: int = 0
-    unverified: int = 0           # PostgreSQL unreachable: presence could not be checked
-    skipped: int = 0              # not observed from start to end: deliberately NO candle (see unobserved_windows)
-    db_unavailable: bool = False
-
-    def add(self, res: WriteResult) -> None:
-        if res.outcome == "closed":
-            if res.status == STATUS_ESTIMATED:
-                self.estimated += 1
-            elif res.status == STATUS_RECOVERED:
-                self.recovered += 1
-            else:
-                self.live += 1
-        elif res.outcome == "incomplete":
-            self.incomplete += 1
-        elif res.outcome == "failed":
-            self.write_failures += 1
-        elif res.outcome == "skipped" and res.reason == "not_fully_observed":
-            self.skipped += 1
-        else:
-            self.pending += 1
-
-    @property
-    def needs_retry(self) -> bool:
-        return self.write_failures > 0 or self.db_unavailable
-
-    def line(self) -> str:
-        return (f"candle reconciliation [{self.reason}]: expected={self.expected} present_in_db={self.present} "
-                f"missing_in_db={self.missing} live={self.live} recovered={self.recovered} estimated={self.estimated} "
-                f"adopted={self.adopted} skipped={self.skipped} incomplete={self.incomplete} pending={self.pending} "
-                f"db_write_failures={self.write_failures} unverified={self.unverified}")
-
-
 # ==============================================================
 # 4. LOCAL STORE (SQLite)
 # ==============================================================
@@ -874,6 +622,12 @@ def verify_sqlite_file(path: Path | str, full: bool = True) -> tuple[bool, str]:
     finally:
         if con is not None:
             con.close()
+
+
+# trades.bucket15 / trades.bucket60 are legacy columns of the existing local SQLite schema (NOT NULL, so they cannot be
+# dropped or left out of an INSERT on an existing database file). Nothing computes or reads candle buckets any more:
+# new rows just get this constant.
+_LEGACY_BUCKET = ""
 
 
 class LocalStore:
@@ -999,9 +753,9 @@ class LocalStore:
         """Valid cached trades must not be thrown away silently. Work on a COPY (the preserved file stays untouched):
         read every table straight from its table b-tree (NOT INDEXED, so index-only damage cannot hurt) and merge
         them in one transaction - but only if EVERY table was read completely. A partial trades table would leave
-        silent gaps in already-closed candle windows, so then nothing is merged and the cache is rebuilt from the
+        silent gaps in the stored trades, so then nothing is merged and the cache is rebuilt from the
         floorsheet (the damaged file is kept). The -shm file is never copied: SQLite rebuilds it from the WAL."""
-        tables = ("trades", "closed_windows", "partial_windows", "window_state", "meta")
+        tables = ("trades", "meta")
         with tempfile.TemporaryDirectory(prefix="floorsheet_salvage_") as tmp:
             work = Path(tmp) / "salvage.db"
             shutil.copy2(src, work)
@@ -1039,9 +793,9 @@ class LocalStore:
             log.error("salvage: merge failed (%s); rolled back, cache rebuilt from the floorsheet. Damaged file kept: %s",
                       exc, src)
             return
-        log.warning("salvage: recovered %d trade(s), %d closed + %d partial window(s), %d meta row(s) from %s "
+        log.warning("salvage: recovered %d trade(s), %d meta row(s) from %s "
                     "(every table was fully readable; the damage was outside the table data)",
-                    counts["trades"], counts["closed_windows"], counts["partial_windows"], counts["meta"], src)
+                    counts["trades"], counts["meta"], src)
 
     # ---- durability: checkpoint / snapshot / clean shutdown -------------
     def checkpoint(self, reason: str = "") -> bool:
@@ -1138,23 +892,6 @@ class LocalStore:
             CREATE INDEX IF NOT EXISTS ix_trades_b60 ON trades (bucket60);
             CREATE INDEX IF NOT EXISTS ix_trades_unsynced ON trades (trade_date, symbol) WHERE daily_synced = 0;
             CREATE INDEX IF NOT EXISTS ix_trades_sym_ord ON trades (trade_date, symbol, ord);
-            CREATE TABLE IF NOT EXISTS closed_windows (
-                timeframe TEXT NOT NULL, bucket_start TEXT NOT NULL,
-                PRIMARY KEY (timeframe, bucket_start)
-            );
-            CREATE TABLE IF NOT EXISTS partial_windows (
-                timeframe TEXT NOT NULL, bucket_start TEXT NOT NULL,
-                PRIMARY KEY (timeframe, bucket_start)
-            );
-            CREATE TABLE IF NOT EXISTS window_state (
-                timeframe TEXT NOT NULL, bucket_start TEXT NOT NULL,
-                state TEXT NOT NULL,              -- closed | incomplete | pending | write_failed | skipped
-                candle_status TEXT, reason TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0, fingerprint TEXT,
-                symbols_written INTEGER NOT NULL DEFAULT 0, symbols_unresolved INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT, updated_at TEXT NOT NULL,
-                PRIMARY KEY (timeframe, bucket_start)
-            );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS scan_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT, started_at TEXT NOT NULL,
@@ -1197,8 +934,6 @@ class LocalStore:
         scrape (the trades happened somewhere in [seen_since, seen_at]). None = interval unknown.
         session_type = PRE_OPEN | CONTINUOUS | UNCLASSIFIED (None only for days that are not on the session grid).
         INSERT OR IGNORE on (trade_date, contract_no): a re-scraped trade is never duplicated nor re-classified."""
-        b15 = bucket_start(seen_at, 15).isoformat()
-        b60 = bucket_start(seen_at, 60).isoformat()
         since = min(seen_since, seen_at).isoformat() if seen_since is not None else None
         before = self.con.total_changes
         self.con.executemany(
@@ -1206,7 +941,7 @@ class LocalStore:
             "rate_c, amount_c, seen_at, seen_since, bucket15, bucket60, session_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (trade_date.isoformat(), r.contract_no, r.ord, r.sn, r.symbol, r.buyer, r.seller, r.qty,
-                 r.rate_c, r.amount_c, seen_at.isoformat(), since, b15, b60, session_type)
+                 r.rate_c, r.amount_c, seen_at.isoformat(), since, _LEGACY_BUCKET, _LEGACY_BUCKET, session_type)
                 for r in rows
             ],
         )
@@ -1216,18 +951,6 @@ class LocalStore:
     def dates_with_trades(self) -> list[date]:
         cur = self.con.execute("SELECT DISTINCT trade_date FROM trades ORDER BY trade_date")
         return [date.fromisoformat(r[0]) for r in cur]
-
-    def last_rates_before(self, trade_date: date, before_iso: str) -> dict[str, int]:
-        """Last traded rate (paisa) per symbol among CONTINUOUS trades first seen before `before_iso` (a flat candle
-        never takes its price from a pre-open / unclassified trade)."""
-        cur = self.con.execute(
-            """WITH t AS (SELECT symbol, rate_c,
-                                 ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord DESC) AS d
-                          FROM trades WHERE trade_date = ? AND seen_at < ? AND session_type = 'CONTINUOUS')
-               SELECT symbol, rate_c FROM t WHERE d = 1""",
-            (trade_date.isoformat(), before_iso),
-        )
-        return {s: r for s, r in cur}
 
     def last_contract(self, trade_date: date) -> tuple[str, int] | None:
         """(contract_no, sn) of the newest stored trade of that day: the resume point."""
@@ -1249,11 +972,6 @@ class LocalStore:
              rep.asof_start.isoformat() if rep.asof_start else None,
              rep.asof_end.isoformat() if rep.asof_end else None,
              " | ".join([*rep.warnings, *rep.notes])[:2000]))
-        self.con.commit()
-
-    def reopen_window(self, timeframe: str, bucket: str) -> None:
-        """Forget that a window was written, so the next close_windows rewrites it (late trades were found)."""
-        self.con.execute("DELETE FROM closed_windows WHERE timeframe = ? AND bucket_start = ?", (timeframe, bucket))
         self.con.commit()
 
     # ---- daily (market_snapshot / symbol_daily_prices) --------------------
@@ -1316,110 +1034,6 @@ class LocalStore:
             )
         self.con.commit()
 
-    # ---- candle windows -------------------------------------------------
-    def window_stats(self, column: str, bucket: str) -> list[tuple]:
-        """Per symbol, ONLY from trades first seen inside this window:
-        (symbol, open_c, high_c, low_c, close_c, volume, amount_c).
-        'bucket1d' = the whole trading day (the window label starts with its date)."""
-        assert column in ("bucket15", "bucket60", "bucket1d")
-        where, param = ("trade_date = ?", bucket[:10]) if column == "bucket1d" else (f"{column} = ?", bucket)
-        where += " AND session_type = 'CONTINUOUS'"          # pre-open / unclassified trades never enter a regular candle
-        cur = self.con.execute(
-            f"""WITH t AS (
-                    SELECT symbol, rate_c, qty, amount_c,
-                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord ASC)  AS a,
-                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord DESC) AS d
-                    FROM trades WHERE {where})
-                SELECT symbol,
-                       MAX(CASE WHEN a = 1 THEN rate_c END), MAX(rate_c), MIN(rate_c),
-                       MAX(CASE WHEN d = 1 THEN rate_c END), SUM(qty), SUM(amount_c)
-                FROM t GROUP BY symbol""",
-            (param,),
-        )
-        return cur.fetchall()
-
-    def is_closed(self, timeframe: str, bucket: str) -> bool:
-        return self.con.execute(
-            "SELECT 1 FROM closed_windows WHERE timeframe = ? AND bucket_start = ?", (timeframe, bucket)
-        ).fetchone() is not None
-
-    def mark_closed(self, timeframe: str, bucket: str) -> None:
-        self.con.execute("INSERT OR IGNORE INTO closed_windows VALUES (?, ?)", (timeframe, bucket))
-        self.con.commit()
-
-    def is_partial(self, timeframe: str, bucket: str) -> bool:
-        return self.con.execute(
-            "SELECT 1 FROM partial_windows WHERE timeframe = ? AND bucket_start = ?", (timeframe, bucket)
-        ).fetchone() is not None
-
-    def mark_partial(self, timeframe: str, bucket: str) -> None:
-        self.con.execute("INSERT OR IGNORE INTO partial_windows VALUES (?, ?)", (timeframe, bucket))
-        self.con.commit()
-
-    def is_skipped(self, timeframe: str, bucket: str) -> bool:
-        """The window was not observed from its start to its end: no candle is ever generated for it."""
-        return self.con.execute(
-            "SELECT 1 FROM window_state WHERE timeframe = ? AND bucket_start = ? AND state = 'skipped'",
-            (timeframe, bucket)).fetchone() is not None
-
-    def mark_skipped(self, timeframe: str, bucket: str, reason: str = "not_fully_observed") -> bool:
-        """Record a window as skipped (terminal, survives restarts through the SQLite snapshot). A window that was
-        already written (closed) is never touched. True = newly recorded."""
-        if self.is_closed(timeframe, bucket):
-            return False
-        st = self.get_window_state(timeframe, bucket)
-        if st and st["state"] in ("skipped", "closed"):
-            return False
-        self.set_window_state(timeframe, bucket, "skipped", reason=reason)
-        return True
-
-    def unpriced_symbols(self, trade_date: date, before_iso: str) -> set[str]:
-        """Symbols whose newest price before `before_iso` is unknown: trades of unknown session (a late start's first
-        look at the floorsheet) and no CONTINUOUS trade before it. A flat candle for them would show an old
-        previous-day price as if it were current, so none is written."""
-        cur = self.con.execute(
-            """SELECT DISTINCT symbol FROM trades
-               WHERE trade_date = ? AND seen_at < ? AND COALESCE(session_type, 'UNCLASSIFIED') = 'UNCLASSIFIED'
-                 AND symbol NOT IN (SELECT symbol FROM trades WHERE trade_date = ? AND seen_at < ?
-                                    AND session_type = 'CONTINUOUS')""",
-            (trade_date.isoformat(), before_iso, trade_date.isoformat(), before_iso))
-        return {r[0] for r in cur}
-
-    def day_has_partial(self, day: date) -> bool:
-        """Any 15m / 1h window of this day flagged partial (used for the 1d candle)."""
-        return self.con.execute(
-            "SELECT 1 FROM partial_windows WHERE substr(bucket_start, 1, 10) = ? LIMIT 1", (day.isoformat(),)
-        ).fetchone() is not None
-
-    # ---- candle recovery bookkeeping ------------------------------------
-    def window_stats_counted(self, column: str, bucket: str) -> list[tuple]:
-        """window_stats + the number of trades behind each candle: (symbol, o, h, l, c, volume, amount_c, trades)."""
-        assert column in ("bucket15", "bucket60", "bucket1d")
-        where, param = ("trade_date = ?", bucket[:10]) if column == "bucket1d" else (f"{column} = ?", bucket)
-        where += " AND session_type = 'CONTINUOUS'"          # pre-open / unclassified trades never enter a regular candle
-        return self.con.execute(
-            f"""WITH t AS (
-                    SELECT symbol, rate_c, qty, amount_c,
-                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord ASC)  AS a,
-                           ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ord DESC) AS d
-                    FROM trades WHERE {where})
-                SELECT symbol,
-                       MAX(CASE WHEN a = 1 THEN rate_c END), MAX(rate_c), MIN(rate_c),
-                       MAX(CASE WHEN d = 1 THEN rate_c END), SUM(qty), SUM(amount_c), COUNT(*)
-                FROM t GROUP BY symbol""", (param,)).fetchall()
-
-    def day_signature(self, day: date) -> tuple[int, int | None]:
-        """(trade count, newest contract ord) of a day: cheap change detector for cached intervals."""
-        return tuple(self.con.execute("SELECT COUNT(*), MAX(ord) FROM trades WHERE trade_date = ?",
-                                      (day.isoformat(),)).fetchone())
-
-    def day_trade_rows(self, day: date) -> list[tuple]:
-        """(symbol, ord, rate_c, qty, amount_c, seen_at, seen_since, session_type) of every trade of the day, in
-        contract order."""
-        return self.con.execute(
-            "SELECT symbol, ord, rate_c, qty, amount_c, seen_at, seen_since, session_type FROM trades "
-            "WHERE trade_date = ? ORDER BY ord", (day.isoformat(),)).fetchall()
-
     # ---- sessions ------------------------------------------------------
     def session_counts(self, day: date) -> dict[str, int]:
         """{session_type: trades}; rows stored before sessions existed are counted under 'LEGACY'."""
@@ -1434,11 +1048,6 @@ class LocalStore:
             "MIN(CASE WHEN session_type = 'CONTINUOUS' THEN ord END) FROM trades WHERE trade_date = ?",
             (day.isoformat(),)).fetchone())
 
-    def day_has_unclassified(self, day: date) -> bool:
-        """Trades of this day whose session is unknown (UNCLASSIFIED, or NULL = stored before sessions existed)."""
-        return self.con.execute("SELECT 1 FROM trades WHERE trade_date = ? AND (session_type IS NULL OR "
-                                "session_type = 'UNCLASSIFIED') LIMIT 1", (day.isoformat(),)).fetchone() is not None
-
     def preopen_summary(self, day: date) -> dict:
         """The separately stored pre-open record of a day (rows stay in `trades`, classified PRE_OPEN)."""
         n, syms, first, last, qty, amt = self.con.execute(
@@ -1447,48 +1056,6 @@ class LocalStore:
             (day.isoformat(),)).fetchone()
         return {"trades": n, "symbols": syms, "first_contract": first, "last_contract": last,
                 "quantity": qty, "amount_c": amt}
-
-    def window_fingerprint(self, day: date, start_iso: str, end_iso: str) -> str:
-        """Identity of the SOURCE DATA that can influence one window: how many trades' observation intervals overlap
-        it and the newest of them. A pending / incomplete window is retried only when this changes."""
-        n, mx = self.con.execute(
-            "SELECT COUNT(*), MAX(ord) FROM trades WHERE trade_date = ? AND seen_at >= ? "
-            "AND COALESCE(seen_since, ?) < ?",
-            (day.isoformat(), start_iso, at(day, MARKET_OPEN).isoformat(), end_iso)).fetchone()
-        return f"{n}:{mx}"
-
-    _STATE_COLS = ("state", "candle_status", "reason", "attempts", "fingerprint", "symbols_written",
-                   "symbols_unresolved", "last_error", "updated_at")
-
-    def get_window_state(self, timeframe: str, bucket: str) -> dict | None:
-        row = self.con.execute(
-            f"SELECT {','.join(self._STATE_COLS)} FROM window_state WHERE timeframe = ? AND bucket_start = ?",
-            (timeframe, bucket)).fetchone()
-        return dict(zip(self._STATE_COLS, row)) if row else None
-
-    def set_window_state(self, timeframe: str, bucket: str, state: str, *, candle_status: str | None = None,
-                         reason: str | None = None, fingerprint: str | None = None, written: int = 0,
-                         unresolved: int = 0, error: str | None = None) -> None:
-        """Durable recovery state of one window (kept in the SQLite snapshot, so a restarted run still knows)."""
-        self.con.execute(
-            """INSERT INTO window_state (timeframe, bucket_start, state, candle_status, reason, attempts, fingerprint,
-                                         symbols_written, symbols_unresolved, last_error, updated_at)
-               VALUES (?,?,?,?,?,1,?,?,?,?,?)
-               ON CONFLICT (timeframe, bucket_start) DO UPDATE SET
-                   state = excluded.state, candle_status = excluded.candle_status, reason = excluded.reason,
-                   attempts = window_state.attempts + 1, fingerprint = excluded.fingerprint,
-                   symbols_written = excluded.symbols_written, symbols_unresolved = excluded.symbols_unresolved,
-                   last_error = excluded.last_error, updated_at = excluded.updated_at""",
-            (timeframe, bucket, state, candle_status, reason, fingerprint, written, unresolved, error,
-             utc_now().isoformat()))
-        self.con.commit()
-
-    def clear_retry_gate(self, timeframe: str, bucket: str) -> None:
-        """Forget an incomplete / pending verdict so the next attempt re-runs the recovery (used when PostgreSQL does
-        not hold the window although SQLite says it was handled). write_failed / closed states are left alone."""
-        self.con.execute("DELETE FROM window_state WHERE timeframe = ? AND bucket_start = ? "
-                         "AND state IN ('incomplete', 'pending')", (timeframe, bucket))
-        self.con.commit()
 
     # ---- meta / housekeeping -------------------------------------------
     def get_last_ok(self) -> datetime | None:
@@ -1516,9 +1083,6 @@ class LocalStore:
         try:
             with self.con:
                 self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
-                self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-                self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-                self.con.execute("DELETE FROM window_state WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
                 self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%'")     # legacy keys, no longer written
                 self.con.execute("DELETE FROM scan_log WHERE substr(started_at, 1, 10) < ?", (cutoff,))
         except sqlite3.DatabaseError as exc:
@@ -1539,9 +1103,6 @@ class LocalStore:
             self._salvage_pending()
             with self.con:
                 self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
-                self.con.execute("DELETE FROM closed_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-                self.con.execute("DELETE FROM partial_windows WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
-                self.con.execute("DELETE FROM window_state WHERE substr(bucket_start, 1, 10) < ?", (cutoff,))
                 self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%'")     # legacy keys, no longer written
                 self.con.execute("DELETE FROM scan_log WHERE substr(started_at, 1, 10) < ?", (cutoff,))
 
@@ -1763,6 +1324,33 @@ def find_next_button(driver):
 
     return None
 
+
+def find_previous_button(driver):
+    """Locate an enabled Previous pagination control; return None if unavailable."""
+    try:
+        candidates = driver.find_elements(
+            By.XPATH,
+            "//a[contains(normalize-space(.), 'Previous')] | "
+            "//a[contains(normalize-space(.), 'Prev')] | "
+            "//a[@aria-label='Previous'] | //button[@aria-label='Previous'] | "
+            "//li[contains(@class,'previous')]//a | //li[contains(@class,'previous')]//button"
+        )
+    except Exception:
+        return None
+    for el in candidates:
+        try:
+            parent_class = el.find_element(By.XPATH, "./..").get_attribute("class") or ""
+            el_class = el.get_attribute("class") or ""
+            aria_disabled = (el.get_attribute("aria-disabled") or "").lower()
+            disabled_attr = el.get_attribute("disabled")
+            if ("disabled" in parent_class.lower() or "disabled" in el_class.lower()
+                    or aria_disabled == "true" or disabled_attr is not None):
+                continue
+            return el
+        except Exception:
+            continue
+    return None
+
 def _current_row_count(driver):
     """Row count of the floorsheet tbody right now (0 if not present)."""
     return driver.execute_script(_COUNT_JS) or 0
@@ -1969,6 +1557,49 @@ def extract_current_page(driver):
 
 # --- live scraping --------------------------------------------------------
 
+# Numbered pagination (ngx-pagination: <pagination-controls><ul class="ngx-pagination"><li class="current">..).
+# Nothing here is assumed to exist: when the numbers cannot be read, goto_page raises and the walk stays sequential.
+_PAGER_ROOT_JS = ("const pc = document.querySelector('pagination-controls') || document.querySelector('ul.ngx-pagination')"
+                  " || document.querySelector('.pagination');")
+_PAGER_ITEMS_JS = _PAGER_ROOT_JS + r"""
+if (!pc) return null;
+return Array.from(pc.querySelectorAll('li')).map((li, i) => {
+  const a = li.querySelector('a, button');
+  const spans = li.querySelectorAll('span');
+  const label = (li.textContent || '').replace(/\s+/g, ' ').trim();
+  const cand = spans.length ? (spans[spans.length - 1].textContent || '').trim() : label;
+  let num = /^\d+$/.test(cand) ? parseInt(cand, 10) : null;
+  const cls = (li.className || '').toLowerCase();
+  const cur = cls.includes('current') || cls.includes('active')
+              || li.querySelector('[aria-current="page"]') !== null
+              || (a && a.getAttribute('aria-current') === 'page');
+  return {i: i, num: num, current: !!cur, disabled: cls.includes('disabled'), hasLink: !!a && !cls.includes('ellipsis')};
+});
+"""
+_PAGER_CLICK_JS = _PAGER_ROOT_JS + r"""
+if (!pc) return false;
+const li = pc.querySelectorAll('li')[arguments[0]];
+const a = li ? li.querySelector('a, button') : null;
+if (!a) return false;
+a.click();
+return true;
+"""
+
+
+def pagination_items(driver) -> list[dict]:
+    """The <li> entries of the pagination control: {i, num, current, disabled, hasLink}. [] when absent."""
+    try:
+        return driver.execute_script(_PAGER_ITEMS_JS) or []
+    except Exception:
+        return []
+
+
+def displayed_page_number(driver) -> int | None:
+    """The page number the pagination control marks as current, or None when it cannot be read unambiguously."""
+    nums = {it["num"] for it in pagination_items(driver) if it.get("current") and it.get("num") is not None}
+    return nums.pop() if len(nums) == 1 else None
+
+
 class SeleniumPager:
     """Thin wrapper over the page so the walking logic (collect_new_rows) can be
     tested without a browser. With WARM_PAGE the page stays open: refresh()
@@ -2022,14 +1653,47 @@ class SeleniumPager:
     def refresh(self) -> None:
         """Get fresh data: warm (Filter click) when possible, else a full load()."""
         self.warm_count += 1
-        if WARM_PAGE and self.loaded and not self.dirty and self.warm_count <= WARM_FULL_RELOAD_EVERY:
+        if WARM_PAGE and self.loaded and self.warm_count <= WARM_FULL_RELOAD_EVERY:
             try:
-                if self._warm_refresh():
+                # A previous cycle may have stopped on page N. Return to page 1 using
+                # the site's Previous control, then refresh in-place. If the control
+                # is absent or navigation is uncertain, fall back to a clean load.
+                if self.dirty and not self.return_to_first_page():
+                    log.info("could not safely return to page 1; using full page load")
+                elif self._warm_refresh():
                     self.warm = True
+                    self.dirty = False
                     return
             except Exception as e:
                 log.warning("warm refresh failed (%s); reloading the page", e)
         self.load()
+
+    def return_to_first_page(self) -> bool:
+        """Move back to page 1 without reloading; fail closed if navigation is ambiguous."""
+        if self.page_no <= 1:
+            self.page_no = 1
+            self.dirty = False
+            return True
+        d = self.driver
+        for _ in range(min(self.page_no - 1, MAX_PAGES_PER_CYCLE)):
+            old_first = get_first_transaction_no(d)
+            button = find_previous_button(d)
+            if button is None or old_first is None:
+                return False
+            try:
+                d.execute_script("arguments[0].click();", button)
+                WebDriverWait(d, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
+                    lambda x: get_first_transaction_no(x) != old_first
+                )
+            except (TimeoutException, StaleElementReferenceException):
+                log_page_diagnostics(d, "previous_page_stuck", self.page_no)
+                return False
+            self.page_no -= 1
+        if self.page_no != 1:
+            return False
+        self.dirty = False
+        log.info("returned to page 1 using pagination controls")
+        return True
 
     def _warm_refresh(self) -> bool:
         d = self.driver
@@ -2046,6 +1710,7 @@ class SeleniumPager:
         if not wait_for_stable_table(d, timeout=10):
             return False
         self.page_no = 1
+        self.dirty = False
         self.set_page_size()                # the refresh may have reset it to the site default
         # The banner is how we know the data really was refreshed.
         if is_market_open() and (npt_now() - get_asof_datetime(d)).total_seconds() > WARM_MAX_ASOF_AGE_SECONDS:
@@ -2138,6 +1803,62 @@ class SeleniumPager:
                 time.sleep(1)
         return []
 
+    def goto_page(self, target: int) -> int:
+        """Jump FORWARD to page `target` by clicking the pagination's numbered links (several hops when the control
+        shows only a window of numbers). Every hop is verified: the control must mark the clicked number as current
+        AND the table must have changed. Retries use MAX_RETRIES_PER_PAGE like next_page. Raises ProviderError when
+        the page numbers cannot be read, no link leads towards the target, or a hop does not land - the caller then
+        falls back to the sequential walk. Returns the page now displayed."""
+        d = self.driver
+        shown = displayed_page_number(d)
+        if shown is None:
+            log_page_diagnostics(d, "page_number_unreadable", self.page_no)
+            raise ProviderError("the displayed page number cannot be read: not jumping")
+        if shown != self.page_no:
+            raise ProviderError(f"pager state inconsistent: counted page {self.page_no}, control shows page {shown}")
+        if target <= shown:
+            raise ProviderError(f"goto_page only moves forward (on page {shown}, asked for page {target})")
+        hops, started = 0, time.monotonic()
+        max_hops = target - shown + 5      # worst case: the control offers a window of numbers and every hop moves one page
+        while shown < target:
+            hops += 1
+            if hops > max_hops:
+                raise ProviderError(f"page {target} not reached after {max_hops} hops (stopped on {shown})")
+            reachable = [it for it in pagination_items(d) if it.get("num") is not None and it.get("hasLink")
+                         and not it.get("disabled") and not it.get("current") and shown < it["num"] <= target]
+            if not reachable:
+                log_page_diagnostics(d, "jump_no_link", shown)
+                raise ProviderError(f"no numbered link between page {shown} and page {target}: page {target} is "
+                                    f"outside the current page range or the control has changed")
+            shown = self._click_numbered(max(it["num"] for it in reachable), shown)
+            self.page_no = shown
+            self.dirty = True                # no longer on page 1: the next cycle reloads
+        log.info("[RESUME] navigation reached page %d in %d hop(s), %.1fs", shown, hops, time.monotonic() - started)
+        return shown
+
+    def _click_numbered(self, num: int, before: int) -> int:
+        d = self.driver
+        old_first = get_first_transaction_no(d)
+        for attempt in range(1, MAX_RETRIES_PER_PAGE + 1):
+            item = next((it for it in pagination_items(d) if it.get("num") == num and it.get("hasLink")), None)
+            try:
+                clicked = bool(item) and d.execute_script(_PAGER_CLICK_JS, item["i"])
+            except Exception as e:
+                log.warning("[RESUME] click on page %d failed (%d/%d): %s", num, attempt, MAX_RETRIES_PER_PAGE, e)
+                clicked = False
+            if clicked:
+                try:
+                    WebDriverWait(d, PAGE_LOAD_TIMEOUT, poll_frequency=DOM_POLL_SECONDS).until(
+                        lambda x: displayed_page_number(x) == num and get_first_transaction_no(x) != old_first)
+                    wait_for_stable_table(d, timeout=10)
+                    return num
+                except TimeoutException:
+                    log.warning("[RESUME] page %d did not open after the click (retry %d/%d, was page %d)", num,
+                                attempt, MAX_RETRIES_PER_PAGE, before)
+            time.sleep(2)
+        log_page_diagnostics(d, "jump_stuck", before)
+        raise ProviderError(f"could not open page {num} from page {before}")
+
     def next_page(self) -> bool:
         d = self.driver
         old_first = get_first_transaction_no(d)
@@ -2199,6 +1920,87 @@ def detect_direction(page_rows: list[dict]) -> str:
     return page_stat(1, page_rows).direction
 
 
+class ResumeFallback(Exception):
+    """The smart resume cannot be trusted any more (jump failed, wrong page, SN / numbering / count mismatch): the
+    walk is repeated as a normal walk from page 1 (_walk_pages). Never escapes collect_new_rows."""
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    """Where a deep walk may start. ok=False means: no usable checkpoint, scan from page 1 (reason says why)."""
+    ok: bool
+    reason: str = ""
+    last_page: int | None = None          # estimated last successfully scraped page
+    start_page: int = 1                   # page to jump to (1 = no jump)
+    known_count: int = 0
+    checkpoint: dict | None = None
+
+
+def resume_checkpoint_key(d: date) -> str:
+    return f"resume_ckpt:{d.isoformat()}"
+
+
+def estimate_last_page(known_count: int, page_size: int) -> int | None:
+    """Last page the stored contracts of the day fill: ceil(known / page size). None = nothing stored."""
+    if known_count <= 0 or page_size <= 0:
+        return None
+    return -(-known_count // page_size)
+
+
+def resume_start_page(last_page: int) -> int:
+    """The 10-page overlap rule. Pages 1..15 -> 1; 16 -> 6; 30 -> 20; 60 -> 50; 80 -> 70."""
+    if last_page > RESUME_MIN_LAST_PAGE:
+        return max(1, last_page - RESUME_OVERLAP_PAGES)
+    return 1
+
+
+def plan_resume(target_date: date, known_count: int, page_size: int, raw_checkpoint: str | None,
+                max_pages: int | None = None) -> ResumePlan:
+    """Validate the persistent checkpoint against the live store and compute the start page. Pure function.
+    The checkpoint is written ONLY after a walk that reached the final page was persisted (Engine._save_resume_
+    checkpoint), so 'no checkpoint' / 'invalid checkpoint' simply mean: scan from page 1."""
+    max_pages = MAX_PAGES_PER_CYCLE if max_pages is None else max_pages
+    if not raw_checkpoint:
+        return ResumePlan(False, "no checkpoint stored for this day")
+    try:
+        ck = json.loads(raw_checkpoint)
+        if not isinstance(ck, dict):
+            raise ValueError("not an object")
+        ck_date, ck_size = date.fromisoformat(ck["date"]), int(ck["page_size"])
+        ck_last, ck_known, ck_rows = int(ck["last_page"]), int(ck["known_count"]), int(ck["site_rows"])
+        version = int(ck.get("v", 0))
+    except (ValueError, KeyError, TypeError) as e:
+        return ResumePlan(False, f"checkpoint unreadable ({type(e).__name__}: {e})")
+    if version != RESUME_CHECKPOINT_VERSION:
+        return ResumePlan(False, f"checkpoint version {version} is not {RESUME_CHECKPOINT_VERSION}")
+    if ck_date != target_date:
+        return ResumePlan(False, f"checkpoint is for {ck_date}, not {target_date}")
+    if ck_size != page_size:
+        return ResumePlan(False, f"checkpoint page size {ck_size} differs from the current page size {page_size}")
+    if ck_last < 1 or ck_rows < 1 or ck_last != -(-ck_rows // ck_size):
+        return ResumePlan(False, f"checkpoint is inconsistent (last page {ck_last}, site rows {ck_rows})")
+    if known_count < ck_known:
+        return ResumePlan(False, f"store holds {known_count} contract(s), fewer than the {ck_known} at the checkpoint")
+    est = estimate_last_page(known_count, page_size)
+    if est is None or est < ck_last:
+        return ResumePlan(False, f"estimated last page {est} is below the checkpoint page {ck_last}")
+    if est > max_pages:
+        return ResumePlan(False, f"estimated last page {est} is outside the page range (max {max_pages})")
+    return ResumePlan(True, "", last_page=est, start_page=resume_start_page(est), known_count=known_count,
+                      checkpoint=ck)
+
+
+class _ResumeRun:
+    """Mutable state of the smart resume inside ONE _walk_once call."""
+    def __init__(self):
+        self.attempted = False        # the plan was asked for (once per walk)
+        self.active = False           # the walk jumped: failures now mean 'repeat as a full walk'
+        self.landing: int | None = None   # page to check once it has been read (SN / numbering evidence)
+        self.plan: ResumePlan | None = None
+        self.skipped = 0
+        self.note = ""                # why the plan was not used (for the report)
+
+
 class ScanValidator:
     """Staging + validation of ONE pagination walk. Nothing here touches the store: collect_new_rows feeds it page
     by page and hands the caller `new_rows` only together with a ScanReport.
@@ -2228,6 +2030,34 @@ class ScanValidator:
         self._last_set: set[str] = set()
         self._saw_known = False
         self._sn_global: bool | None = None
+        self._expected_next = 1                 # the page number the next add_page must carry (moves on a resume jump)
+
+    def begin_segment(self, page_no: int) -> None:
+        """A resume jump: the next page is `page_no`, not previous + 1. Sequential numbering is required from here on
+        (add_page still fails on any further jump), and the 'same as the page before' test starts afresh."""
+        self._expected_next = page_no
+        self._last_set = set()
+
+    def check_landing(self, page_no: int, stat: PageStat) -> str | None:
+        """First page read after a jump: the SN column is an independent witness of WHICH page the site really
+        showed. SN is the row's rank in the live listing, so a global page starts at (page - 1) * size + 1.
+        -> None when consistent, else the reason the jump cannot be trusted."""
+        rep, size = self.report, self.page_size
+        if stat.sn_first is None or stat.sn_last is None:
+            rep.notes.append(f"page {page_no}: SN column unreadable, page identity rests on the pagination indicator")
+            return None
+        expected_first = (page_no - 1) * size + 1
+        if stat.sn_first == expected_first:
+            if stat.sn_last - stat.sn_first + 1 != stat.rows:
+                return (f"page {page_no}: SN {stat.sn_first}..{stat.sn_last} is not contiguous for {stat.rows} row(s)")
+            self._sn_global, rep.sn_mode = True, "global"
+            return None
+        if stat.sn_first == 1:
+            self._sn_global, rep.sn_mode = False, "per_page"
+            rep.notes.append(f"SN restarts on every page: page {page_no} identified by the pagination indicator only")
+            return None
+        return (f"page {page_no} starts at SN {stat.sn_first}: expected {expected_first} (global SN) or 1 (per-page "
+                f"SN) - the site did not show page {page_no}")
 
     def fail(self, why: str) -> None:
         self.fatal.append(why)
@@ -2236,7 +2066,7 @@ class ScanValidator:
     def add_page(self, page_no: int, rows: list[dict]) -> tuple[PageStat, bool]:
         """Validate and stage one page. -> (its PageStat, whether it contains an already known contract)."""
         rep = self.report
-        expected = len(self._stats) + 1
+        expected = self._expected_next
         if page_no != expected:
             self.fail(f"page numbering jumped: expected page {expected}, got {page_no}")
         stat = page_stat(page_no, rows)
@@ -2259,11 +2089,13 @@ class ScanValidator:
         self._last_set = cset
 
         # --- SN calibration: SN either runs across pages (1..500, 501..1000) or restarts on every page.
-        if prev is not None and page_no == 2:
+        if prev is not None and page_no == 2 and prev.page_no == 1:
             self._sn_global = (prev.sn_last is not None and prev.sn_first == 1
                                and stat.sn_first == prev.sn_last + 1)
             rep.sn_mode = "global" if self._sn_global else "per_page"
-        elif prev is not None and self._sn_global and prev.sn_last is not None and stat.sn_first is not None:
+        elif (prev is not None and prev.page_no == page_no - 1      # contiguous pages only: a resume jump is checked
+              and self._sn_global and prev.sn_last is not None        # by check_landing, not by the SN gap rule
+              and stat.sn_first is not None):
             gap = stat.sn_first - (prev.sn_last + 1)
             if gap:
                 if gap % self.page_size == 0:
@@ -2289,6 +2121,7 @@ class ScanValidator:
 
         # --- staging
         hit_known, valid, added, below_known = False, 0, 0, 0
+        page_known = page_new = 0
         for r in rows:
             cn = r["contract_no"]
             cd = contract_trade_date(cn)
@@ -2304,9 +2137,11 @@ class ScanValidator:
             added += 1
             if cn in self.known:
                 rep.previously_seen += 1
+                page_known += 1
                 hit_known = self._saw_known = True
             else:
                 self.new_rows.append(r)
+                page_new += 1
                 if direction == "desc" and self._saw_known and cd == self.target_date:
                     below_known += 1
         if valid and added == 0 and page_no not in rep.repeated_pages:
@@ -2315,7 +2150,9 @@ class ScanValidator:
         if below_known:
             self.anomalies.append(f"page {page_no}: {below_known} new contract(s) listed below stored ones in a "
                                   f"newest-first page (late arrival or unstable ordering)")
+        stat.known, stat.new = page_known, page_new
         self._stats.append(stat)
+        self._expected_next = page_no + 1
         return stat, hit_known
 
     def note_transition(self, page_no: int, moved: bool) -> None:
@@ -2331,6 +2168,10 @@ class ScanValidator:
         rep.final_page_reached = final_page_reached
         rep.kind = "full" if final_page_reached else "incremental"
         rep.unique_contracts, rep.new_contracts = len(self.rows), len(self.new_rows)
+        rep.pages_scanned = len(self._stats)
+        if final_page_reached and self._stats:       # the final page tells how many rows the site lists
+            last = self._stats[-1]
+            rep.site_rows = (last.page_no - 1) * self.page_size + last.rows
         rep.warnings.extend(self.anomalies)
         if rep.invalid_contracts:
             rep.warnings.append(f"{rep.invalid_contracts} row(s) have an unusable contract number and are not stored")
@@ -2356,6 +2197,7 @@ def collect_new_rows(
     seen_for: Callable[[date], set[str]],
     expected_date: date | None,
     previous_day_check: Callable[[date, list[dict]], bool] | None = None,
+    resume_planner: Callable[[date, set[str]], ResumePlan] | None = None,
 ) -> ScrapeResult:
     """Walk the floorsheet pages and return the contracts that are not stored yet, plus a ScanReport.
 
@@ -2367,11 +2209,14 @@ def collect_new_rows(
       * ordering anomaly              -> the walk continues to the final page (no early stop), report UNCERTAIN;
       * As-of moved during the walk   -> NO retry loop and NO discard: the valid rows are returned, the report is
                                          UNCERTAIN, and the post-close full scans reconcile the day;
-      * newest-first pages that reach a stored contract -> early stop (INCREMENTAL_OK).
+      * newest-first pages that reach a stored contract -> early stop (INCREMENTAL_OK);
+      * deep walk (every page needed) with stored rows and a valid checkpoint (`resume_planner`) -> the pages between
+        the top and (estimated last page - 10) are skipped, see _walk_once. Without a planner (verify_day, tests) every
+        page is read.
     """
     holder: dict = {}
     try:
-        return _walk_pages(pager, seen_for, expected_date, previous_day_check, holder)
+        return _walk_pages(pager, seen_for, expected_date, previous_day_check, holder, resume_planner)
     except ProviderError as e:
         v = holder.get("validator")
         if v is not None and getattr(e, "report", None) is None:
@@ -2381,7 +2226,108 @@ def collect_new_rows(
         raise
 
 
-def _walk_pages(pager, seen_for, expected_date, previous_day_check, holder) -> ScrapeResult:
+def _walk_pages(pager, seen_for, expected_date, previous_day_check, holder, resume_planner=None) -> ScrapeResult:
+    """One walk. If the smart resume was used and cannot be trusted (ResumeFallback), the staged data of that walk is
+    discarded and the walk is repeated as a normal full walk from page 1: a failed resume never yields a falsely
+    successful or incomplete scrape."""
+    try:
+        return _walk_once(pager, seen_for, expected_date, previous_day_check, holder, resume_planner)
+    except ResumeFallback as fb:
+        log.warning("[RESUME] Checkpoint could not be validated")
+        log.warning("[RESUME] Reason: %s", fb)
+        log.warning("[RESUME] Falling back to full scan from page 1")
+        holder.pop("validator", None)
+        pager.invalidate()              # clean load of page 1; walking back with Previous would be slow and uncertain
+        result = _walk_once(pager, seen_for, expected_date, previous_day_check, holder, None)
+        if result.report is not None:
+            result.report.resume = "full_after_fallback"
+            result.report.notes.append(f"resume fallback to a full scan from page 1: {fb}")
+        return result
+
+
+def _fatal_in_walk(v: ScanValidator, rs: _ResumeRun) -> None:
+    """Raise for a structural failure: after a resume jump it means 'repeat as a full walk', otherwise it fails the walk
+    exactly as before."""
+    if v.fatal:
+        if rs.active:
+            raise ResumeFallback("; ".join(v.fatal))
+        raise ProviderError("; ".join(v.fatal))
+
+
+def _resume_jump(pager, v: ScanValidator, rs: _ResumeRun, planner, target_date: date, prior_seen: set[str],
+                 page: int) -> int | None:
+    """A deep walk is needed and `page` has just been validated. Ask for the plan and, when it says so, jump forward.
+    -> the page jumped to, or None (no jump: the walk simply goes on with the next page, which is the existing full
+    scan). Raises ResumeFallback when the jump itself cannot be trusted."""
+    try:
+        plan = planner(target_date, prior_seen)
+    except Exception as e:                          # an unreadable checkpoint must never break the scrape
+        plan = ResumePlan(False, f"checkpoint lookup failed: {e}")
+    rs.plan = plan
+    if not plan.ok:
+        rs.note = plan.reason
+        log.info("[RESUME] Checkpoint could not be validated")
+        log.info("[RESUME] Reason: %s", plan.reason)
+        log.info("[RESUME] Falling back to full scan from page 1")
+        return None
+    log.info("[RESUME] Last successful page: %d (estimated from %d stored contract(s), checkpoint valid)",
+             plan.last_page, plan.known_count)
+    if plan.start_page <= page + 1:
+        rs.note = (f"estimated last page {plan.last_page} needs no jump (start page {plan.start_page}, "
+                   f"already on page {page})")
+        log.info("[RESUME] Estimated last page %d is not above %d (or the walk is already there): normal scan",
+                 plan.last_page, RESUME_MIN_LAST_PAGE)
+        return None
+    log.info("[RESUME] Resume strategy: %d-page overlap", RESUME_OVERLAP_PAGES)
+    log.info("[RESUME] Starting page: %d", plan.start_page)
+    log.info("[RESUME] Jumping directly to page %d (pages %d-%d are covered by the stored rows)", plan.start_page,
+             page + 1, plan.start_page - 1)
+    v.note_transition(page, True)                   # the page we leave must be a full page, or a next page cannot exist
+    _fatal_in_walk(v, rs)
+    try:
+        landed = pager.goto_page(plan.start_page)
+    except ProviderError as e:
+        raise ResumeFallback(f"resume page {plan.start_page} could not be loaded: {e}") from e
+    if landed != plan.start_page:
+        raise ResumeFallback(f"requested page {plan.start_page} but the site shows page {landed}")
+    v.begin_segment(plan.start_page)
+    rs.active, rs.landing, rs.skipped = True, plan.start_page, plan.start_page - page - 1
+    return plan.start_page
+
+
+def _resume_prove(v: ScanValidator, rs: _ResumeRun, prior_seen: set[str], target_date: date,
+                  asof_changed: bool) -> str | None:
+    """The skipped pages were never read. They are accounted for by COUNT: every row the site lists is either one of
+    the known contracts or one that this walk read as new. -> None when the numbers agree, a note when the difference
+    is explained by a moving As-of (new arrivals; the next cycle reads them from page 1), else ResumeFallback."""
+    if not v._stats:
+        raise ResumeFallback("no page was read after the jump")
+    last, size = v._stats[-1], v.page_size
+    site_rows = (last.page_no - 1) * size + last.rows
+    foreign = sum(1 for cn in v.rows if contract_trade_date(cn) != target_date)
+    if foreign:
+        raise ResumeFallback(f"{foreign} contract(s) dated other than {target_date} were read: the row count cannot "
+                             f"account for the skipped pages")
+    new_target = sum(1 for r in v.new_rows if contract_trade_date(r["contract_no"]) == target_date)
+    accounted = len(prior_seen) + new_target
+    if v._sn_global and last.sn_last is not None and last.sn_last != site_rows:
+        raise ResumeFallback(f"final page {last.page_no} ends at SN {last.sn_last} but the site lists {site_rows} "
+                             f"row(s): SN range inconsistent")
+    log.info("[RESUME] Row count check: site lists %d, known %d + new %d = %d", site_rows, len(prior_seen),
+             new_target, accounted)
+    if site_rows == accounted:
+        return None
+    if site_rows > accounted:
+        gap = site_rows - accounted
+        if asof_changed:
+            return (f"{gap} row(s) listed by the site are not read yet; As-of moved during the walk, so they are new "
+                    f"arrivals expected on page 1 of the next cycle")
+        raise ResumeFallback(f"{gap} row(s) listed by the site are neither stored nor read: possible gap in the "
+                             f"{rs.skipped} skipped page(s)")
+    raise ResumeFallback(f"stored + read contracts ({accounted}) exceed the {site_rows} row(s) the site lists")
+
+
+def _walk_once(pager, seen_for, expected_date, previous_day_check, holder, resume_planner=None) -> ScrapeResult:
     pager.refresh()
     result = ScrapeResult(loaded_at=npt_now())
     result.asof = pager.asof()
@@ -2404,11 +2350,14 @@ def _walk_pages(pager, seen_for, expected_date, previous_day_check, holder) -> S
     full_walk = not prior_seen          # nothing stored yet: every page is needed
     final_reached = False
     stopped_on_known = False
+    rs = _ResumeRun()
 
     while page < MAX_PAGES_PER_CYCLE:
         page_rows = pager.read_page()
         if not page_rows:
             if page:
+                if rs.active:
+                    raise ResumeFallback(f"page {page + 1} returned no rows after the jump")
                 if v is not None:
                     v.fail(f"page {page + 1} returned no rows: pagination incomplete")
                 raise ProviderError(f"page {page + 1} returned no rows: pagination incomplete")
@@ -2471,12 +2420,20 @@ def _walk_pages(pager, seen_for, expected_date, previous_day_check, holder) -> S
                 result.pages = page
                 return result
 
-            v = ScanValidator(initial_asof, prior_seen, target_date)
+            v = ScanValidator(initial_asof, prior_seen, target_date, page_size=int(ITEMS_PER_PAGE))
             holder["validator"] = v
 
         stat, hit_known = v.add_page(page, page_rows)
-        if v.fatal:
-            raise ProviderError("; ".join(v.fatal))
+        _fatal_in_walk(v, rs)
+        if rs.attempted:
+            log.info("[SCAN] Scanning page %d: rows=%d existing=%d new=%d", page, stat.rows, stat.known, stat.new)
+        if rs.landing == page:
+            why = v.check_landing(page, stat)
+            if why:
+                raise ResumeFallback(why)
+            log.info("[RESUME] Page %d loaded and validated (requested %d, displayed %d, SN %s..%s)", page,
+                     rs.landing, page, stat.sn_first, stat.sn_last)
+            rs.landing = None
         if stat.direction == "asc" or v.anomalies:
             if not full_walk:
                 log.warning("%s; switching to a full walk to the final page",
@@ -2487,10 +2444,21 @@ def _walk_pages(pager, seen_for, expected_date, previous_day_check, holder) -> S
         if hit_known and not full_walk and stat.direction in ("desc", "single"):
             stopped_on_known = True
             break
-        moved = pager.next_page()
+        # A deep walk with stored rows: skip the pages the store already holds (smart resume, once per walk).
+        if full_walk and prior_seen and resume_planner is not None and not rs.attempted:
+            rs.attempted = True
+            jumped = _resume_jump(pager, v, rs, resume_planner, target_date, prior_seen, page)
+            if jumped:
+                page = jumped - 1               # the loop adds 1 and reads the landing page
+                continue
+        try:
+            moved = pager.next_page()
+        except ProviderError as e:
+            if rs.active:
+                raise ResumeFallback(f"navigation failed after the jump: {e}") from e
+            raise
         v.note_transition(page, moved)
-        if v.fatal:
-            raise ProviderError("; ".join(v.fatal))
+        _fatal_in_walk(v, rs)
         if not moved:
             final_reached = True
             break
@@ -2502,7 +2470,32 @@ def _walk_pages(pager, seen_for, expected_date, previous_day_check, holder) -> S
         return result
 
     # The provider has no snapshot id. A changed As-of is recorded in the report, never turned into a retry loop.
-    report = v.finish(final_reached, stopped_on_known, pager.asof())
+    asof_end = pager.asof()
+    resume_note = None
+    if rs.active:
+        if not final_reached:
+            raise ResumeFallback("the resumed walk ended without reaching the final page")
+        resume_note = _resume_prove(v, rs, prior_seen, target_date, asof_end != initial_asof)
+    report = v.finish(final_reached, stopped_on_known, asof_end)
+    if rs.plan is not None:
+        report.resume_last_page = rs.plan.last_page
+    if rs.active:
+        report.kind, report.resume = "resumed", "skipped_pages"
+        report.resume_start_page, report.resume_skipped_pages = rs.plan.start_page, rs.skipped
+        if resume_note:
+            report.notes.append(resume_note)
+            if report.status in (ScanStatus.VERIFIED_STABLE, ScanStatus.INCREMENTAL_OK):
+                report.status = ScanStatus.UNCERTAIN
+        elif report.status == ScanStatus.VERIFIED_STABLE:
+            report.status = ScanStatus.INCREMENTAL_OK     # structure sound, but not every page was read
+        log.info("[RESUME] Sequential scan completed successfully")
+        log.info("[RESUME] Pages scanned: %d (final page %d, %d page(s) skipped) | unique records: %d | existing: %d | "
+                 "new: %d", report.pages_scanned, report.pages, rs.skipped, report.unique_contracts,
+                 report.previously_seen, report.new_contracts)
+    elif rs.attempted:
+        report.resume = "not_applicable"
+        if rs.note:
+            report.notes.append(f"resume not used: {rs.note}")
     result.report = report
     result.rows = v.new_rows
     if report.direction_flips or report.non_monotonic_pages:
@@ -2744,46 +2737,6 @@ _SNAPSHOT_TAIL = """
     WHERE market_snapshot.trade_date <= EXCLUDED.trade_date
 """
 
-_CANDLE_COLUMNS = ("stock_symbol", "timeframe", "candle_start", "open", "high", "low", "close", "volume",
-                   "candle_status", "is_estimated", "source_trade_count")
-_CANDLE_LITERALS = (("updated_at", "now()"),)
-# Idempotent: a retry REPLACES the row (volume is never added), so it cannot duplicate volume or rows. The WHERE
-# guard makes quality monotonic: an estimated candle can never overwrite an exact one; exact replaces anything
-# (e.g. the 1d candle rebuilt after late trades were found), estimated replaces estimated.
-_CANDLE_TAIL = """
-    ON CONFLICT (stock_symbol, timeframe, candle_start) DO UPDATE SET
-        open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close,
-        volume = EXCLUDED.volume, candle_status = EXCLUDED.candle_status, is_estimated = EXCLUDED.is_estimated,
-        source_trade_count = EXCLUDED.source_trade_count, updated_at = now()
-    WHERE market_candles.is_estimated OR NOT EXCLUDED.is_estimated
-"""
-
-# Recovery metadata on market_candles (same statements as sql/market_candles_recovery_metadata.sql). Backward
-# compatible: existing rows become candle_status='live', is_estimated=false. The unique key is not touched.
-_CANDLE_META_COLUMNS = ("candle_status", "is_estimated", "source_trade_count")
-_CANDLE_META_DDL = (
-    "ALTER TABLE market_candles ADD COLUMN IF NOT EXISTS candle_status text NOT NULL DEFAULT 'live'",
-    "ALTER TABLE market_candles ADD COLUMN IF NOT EXISTS is_estimated boolean NOT NULL DEFAULT false",
-    "ALTER TABLE market_candles ADD COLUMN IF NOT EXISTS source_trade_count integer",
-    """DO $$ BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'market_candles_candle_status_chk') THEN
-            ALTER TABLE market_candles ADD CONSTRAINT market_candles_candle_status_chk
-                CHECK (candle_status IN ('live', 'recovered', 'estimated'));
-        END IF;
-        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'market_candles_estimated_consistent_chk') THEN
-            ALTER TABLE market_candles ADD CONSTRAINT market_candles_estimated_consistent_chk
-                CHECK (is_estimated = (candle_status = 'estimated'));
-        END IF;
-    END $$""",
-)
-_CANDLE_META_CHECK = text(
-    "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() "
-    "AND table_name = 'market_candles' AND column_name IN ('candle_status', 'is_estimated', 'source_trade_count')")
-_CANDLE_PRESENCE = text(
-    "SELECT timeframe, candle_start, COUNT(*), SUM(CASE WHEN is_estimated THEN 1 ELSE 0 END) FROM market_candles "
-    "WHERE timeframe IN :tfs AND candle_start >= :lo AND candle_start < :hi GROUP BY timeframe, candle_start"
-).bindparams(bindparam("tfs", expanding=True))
-
 # symbol_daily_prices: one row per symbol and trading date (see sql/symbol_daily_prices.sql, identical DDL).
 _DAILY_PRICES_DDL = (
     """CREATE TABLE IF NOT EXISTS symbol_daily_prices (
@@ -2859,14 +2812,8 @@ _DAILY_PREVIOUS_CLOSES = text("""
     SELECT stock_symbol, COALESCE(closing_price, latest_price), trade_date, is_final FROM ranked WHERE rn = 1
 """)
 
-_PREVIOUS_CLOSES = text("""
-    SELECT DISTINCT ON (stock_symbol) stock_symbol, close
-    FROM market_candles
-    WHERE timeframe = :timeframe AND candle_start < :before AND candle_start >= :after
-    ORDER BY stock_symbol, candle_start DESC
-""")
-
-# Stocks with no candle in the look-back (first days of a fresh install): use the snapshot row.
+# Legacy previous-close seed (symbols without symbol_daily_prices history, e.g. the first days after that table was
+# introduced): the market_snapshot row.
 _PREVIOUS_CLOSE_FALLBACK = text("""
     SELECT stock_symbol, CASE WHEN trade_date < :day THEN latest_price ELSE previous_close END
     FROM market_snapshot
@@ -2881,7 +2828,6 @@ class PgSink:
         self._session = SessionLocal
         self._dispose = close_database_connection
         self._daily_ok: bool | None = None         # symbol_daily_prices usable? (None = not checked yet)
-        self._candle_meta_ok = False               # market_candles has the recovery columns (verified once)
 
     def _bulk_upsert(self, table: str, columns: tuple[str, ...], tail: str, rows: list[dict],
                      literals: tuple[tuple[str, str], ...] = ()) -> None:
@@ -2942,57 +2888,10 @@ class PgSink:
             return {s: PrevClose(Decimal(str(price)), d, "daily_final" if final else "daily_provisional")
                     for s, price, d, final in db.execute(_DAILY_PREVIOUS_CLOSES, {"day": day})}
 
-    def ensure_candle_schema(self) -> None:
-        """Add the recovery metadata columns (idempotent) and VERIFY they exist. CandleSchemaError when they are
-        missing and cannot be added - no candle is ever written to an incompatible table. Any other exception
-        (database unreachable) propagates as a normal, retryable failure."""
-        if self._candle_meta_ok:
-            return
-        migration_error: Exception | None = None
-        try:
-            with self._session() as db:
-                for statement in _CANDLE_META_DDL:
-                    db.execute(text(statement))
-                db.commit()
-        except Exception as exc:
-            migration_error = exc
-        with self._session() as db:                 # cannot even verify -> transient, raised to the caller
-            present = {r[0] for r in db.execute(_CANDLE_META_CHECK)}
-        missing = [c for c in _CANDLE_META_COLUMNS if c not in present]
-        if missing:
-            raise CandleSchemaError(
-                f"market_candles is missing column(s) {missing} and the migration could not be applied "
-                f"({migration_error}). Run sql/market_candles_recovery_metadata.sql as a privileged user; "
-                f"refusing to write candles without recovery metadata.")
-        if migration_error is not None:
-            log.warning("market_candles migration statements failed (%s) but the metadata columns already exist; "
-                        "continuing", migration_error)
-        self._candle_meta_ok = True
-
-    def upsert_candles(self, rows: list[dict]) -> None:
-        """One committed transaction (all rows or none). Returns only after the COMMIT succeeded."""
-        self.ensure_candle_schema()
-        self._bulk_upsert("market_candles", _CANDLE_COLUMNS, _CANDLE_TAIL, rows, _CANDLE_LITERALS)
-
-    def candle_presence(self, timeframes: list[str], lo: datetime, hi: datetime) -> dict[tuple[str, datetime], tuple[int, int]]:
-        """{(timeframe, candle_start UTC): (rows, estimated rows)} of the candles stored in [lo, hi)."""
-        self.ensure_candle_schema()
-        out: dict[tuple[str, datetime], tuple[int, int]] = {}
+    def previous_closes(self, day: date) -> dict[str, Decimal]:
+        """Legacy previous-close seed per symbol, from the market_snapshot row (see _PREVIOUS_CLOSE_FALLBACK)."""
         with self._session() as db:
-            for tf, cs, n, est in db.execute(_CANDLE_PRESENCE, {"tfs": sorted(set(timeframes)), "lo": lo, "hi": hi}):
-                cs = cs.replace(tzinfo=timezone.utc) if cs.tzinfo is None else cs.astimezone(timezone.utc)
-                out[(tf, cs)] = (int(n), int(est or 0))
-        return out
-
-    def previous_closes(self, timeframe: str, before: datetime, day: date) -> dict[str, Decimal]:
-        after = before - timedelta(days=PREVIOUS_CLOSE_LOOKBACK_DAYS)
-        with self._session() as db:
-            out = {s: c for s, c in db.execute(_PREVIOUS_CLOSES,
-                                               {"timeframe": timeframe, "before": before, "after": after})}
-            for s, c in db.execute(_PREVIOUS_CLOSE_FALLBACK, {"day": day}):
-                if c is not None:
-                    out.setdefault(s, c)
-        return out
+            return {s: c for s, c in db.execute(_PREVIOUS_CLOSE_FALLBACK, {"day": day}) if c is not None}
 
     def close(self) -> None:
         self._dispose()
@@ -3043,90 +2942,6 @@ def build_day_rows(day: date, aggregates: dict[str, dict], previous: dict[str, P
     return price_rows, snapshots
 
 
-def classify_trade(t: TradeInterval, start: datetime, end: datetime) -> str:
-    """'inside' = the whole observation interval lies in [start, end): the trade belongs to this window.
-    'outside' = the interval does not touch it. 'ambiguous' = it overlaps but also reaches outside (missed scrapes):
-    the trade may belong to this window or a neighbour - it is NEVER counted in this window's OHLCV."""
-    if t.hi < start or t.lo >= end:
-        return "outside"
-    if t.lo >= start and t.hi < end:
-        return "inside"
-    return "ambiguous"
-
-
-def build_recovery_candles(timeframe: str, start: datetime, end: datetime, trades: list[TradeInterval],
-                           previous: dict[str, Decimal], day_confirmed: bool,
-                           complete_status: str = STATUS_RECOVERED) -> RecoveryResult:
-    """Rebuild one 15m / 1h window from the stored trades' observation intervals. Pure function (no I/O).
-
-    Per symbol:
-      * inside trades only            -> exact candle (`complete_status`, is_estimated=False). OHLC follows the
-                                         contract number: open = lowest, close = highest.
-      * inside + ambiguous trades     -> 'estimated' candle from the INSIDE trades only (volume is a lower bound).
-      * ambiguous trades only         -> NO candle (reported as unresolved): nothing is invented.
-      * no overlapping trade at all   -> flat candle at the last price known before the window (volume 0); it is
-                                         'estimated' while the day's trade list is not confirmed complete.
-    """
-    candle_start = to_utc(start)
-    inside: dict[str, list[TradeInterval]] = {}
-    ambiguous: dict[str, int] = {}
-    before: dict[str, TradeInterval] = {}
-    for t in trades:
-        kind = classify_trade(t, start, end)
-        if kind == "inside":
-            inside.setdefault(t.symbol, []).append(t)
-        elif kind == "ambiguous":
-            ambiguous[t.symbol] = ambiguous.get(t.symbol, 0) + 1
-        elif t.hi < start and t.session == SESSION_CONTINUOUS:     # definitely before the window
-            cur = before.get(t.symbol)
-            if cur is None or t.ord > cur.ord:
-                before[t.symbol] = t
-    res = RecoveryResult(n_inside=sum(len(v) for v in inside.values()), n_ambiguous=sum(ambiguous.values()))
-
-    def row(symbol: str, o, h, l, c, vol: int, status: str, n: int) -> dict:
-        return {"stock_symbol": symbol, "timeframe": timeframe, "candle_start": candle_start,
-                "open": o, "high": h, "low": l, "close": c, "volume": vol,
-                "candle_status": status, "is_estimated": status == STATUS_ESTIMATED, "source_trade_count": n}
-
-    for symbol, ts in inside.items():
-        ts.sort(key=lambda t: t.ord)
-        rates = [t.rate_c for t in ts]
-        est = symbol in ambiguous
-        res.rows.append(row(symbol, _money(rates[0]), _money(max(rates)), _money(min(rates)), _money(rates[-1]),
-                            sum(t.qty for t in ts), STATUS_ESTIMATED if est else complete_status, len(ts)))
-        (res.estimated if est else res.exact).add(symbol)
-    res.unresolved = {s for s in ambiguous if s not in inside}
-
-    prices = dict(previous)
-    prices.update({s: _money(t.rate_c) for s, t in before.items()})
-    flat_status = complete_status if day_confirmed else STATUS_ESTIMATED
-    for symbol, price in prices.items():
-        if symbol in inside or symbol in ambiguous:
-            continue
-        res.rows.append(row(symbol, price, price, price, price, 0, flat_status, 0))
-        res.flat.add(symbol)
-    return res
-
-
-def mark_gap_partials(store: LocalStore, last_ok: datetime | None, now: datetime) -> None:
-    """Flag the windows that were NOT observed from their start to their end (see unobserved_windows) as partial AND
-    skipped, per timeframe. `last_ok` = the previous good scrape (any day), `now` = the scrape just read. A skipped
-    window never gets a candle (write_window); partial keeps feeding the 1d status (day_has_partial)."""
-    now = now.astimezone(NPT)
-    day = now.date()
-    if now < at(day, MARKET_OPEN):
-        return                                  # before the continuous session there is no window to lose
-    same_day = last_ok is not None and last_ok.astimezone(NPT).date() == day
-    for name, minutes, _col in ALL_TIMEFRAMES:      # always tracked, whatever --timeframes selects
-        for start, end in unobserved_windows(day, minutes, last_ok if same_day else None, now):
-            label = start.isoformat()
-            store.mark_partial(name, label)
-            if name != "1d" and store.mark_skipped(name, label):
-                ev("MISSED_WINDOW_DETECTED", level=logging.WARNING, session=SESSION_CONTINUOUS, stage="candles",
-                   window=(start, end), timeframe=name,
-                   msg="window was not observed from its start to its end: no candle is generated for it")
-
-
 _UNSET = object()
 
 
@@ -3160,7 +2975,6 @@ class Engine:
         self._prev_daily: dict[date, dict[str, PrevClose]] = {}     # previous-close reference per symbol, per day
         self._day_confirmed: dict[date, bool] = {}                  # last completeness verdict per trading day
         self._rejected: dict[date, set[str]] = {}                   # contracts read but invalid: never stored, never "new"
-        self._interval_cache: dict[date, tuple[tuple, list[TradeInterval]]] = {}   # parsed observation intervals
 
     # ---- lazily opened resources ---------------------------------------
     @property
@@ -3194,7 +3008,7 @@ class Engine:
 
     def release_resources(self, reason: str = "") -> None:
         """Idempotent, safe to call at any time (also from the shutdown path). Durable data is NEVER deleted here:
-        pending PostgreSQL sync / windows / recovery metadata stay in SQLite; only handles and caches are released.
+        pending PostgreSQL sync / recovery metadata stay in SQLite; only handles and caches are released.
         Order: SQLite first (WAL checkpoint + verified snapshot, because Chrome's quit() can hang), then PostgreSQL,
         then the browser. Opened-by-factory objects are dropped so the next cycle recreates them."""
         released = []
@@ -3222,8 +3036,7 @@ class Engine:
                 ev("RESOURCE_RELEASE_FAILED", level=logging.ERROR, resource="browser", error=exc)
         self.pager = None
         # temporary memory only: everything below is rebuilt from SQLite / PostgreSQL on demand
-        for cache in (self._seen, self._prev_seed, self._prev_daily, self._day_confirmed, self._rejected,
-                      self._interval_cache):
+        for cache in (self._seen, self._prev_seed, self._prev_daily, self._day_confirmed, self._rejected):
             cache.clear()
         self.last_result = None
         self.last_state = None
@@ -3280,9 +3093,35 @@ class Engine:
             return False
         return self.store.previous_overlap(trade_date, contracts) / len(contracts) >= 0.9
 
+    def _resume_plan(self, d: date, known: set[str]) -> ResumePlan:
+        """Checkpoint + stored contracts -> where a deep walk may start (plan_resume). Read-only."""
+        return plan_resume(d, len(known), int(ITEMS_PER_PAGE), self.store.get_meta(resume_checkpoint_key(d)))
+
+    def _save_resume_checkpoint(self, d: date, rep: ScanReport) -> None:
+        """Persist 'the site was read to its final page and everything it listed is stored'. Called by scrape_and_sync
+        only AFTER the walk's rows were committed. Never written for failed / uncertain walks or when the store does
+        not hold at least every row the site listed, so the checkpoint can only lag behind the truth, never run ahead."""
+        if not (rep.final_page_reached and rep.site_rows and rep.pages
+                and rep.status in (ScanStatus.VERIFIED_STABLE, ScanStatus.INCREMENTAL_OK)):
+            return
+        known = len(self.known_for(d))
+        if known < rep.site_rows:
+            log.info("[RESUME] checkpoint not updated: %d known contract(s) < %d site row(s)", known, rep.site_rows)
+            return
+        size = int(ITEMS_PER_PAGE)
+        newest = self.store.last_contract(d)
+        self.store.set_meta(resume_checkpoint_key(d), json.dumps({
+            "v": RESUME_CHECKPOINT_VERSION, "date": d.isoformat(), "page_size": size,
+            "last_page": -(-rep.site_rows // size), "site_rows": rep.site_rows, "known_count": known,
+            "last_contract": newest[0] if newest else None, "kind": rep.kind,
+            "asof": rep.asof_end.isoformat() if rep.asof_end else None, "saved_at": utc_now().isoformat()}))
+        log.info("[RESUME] checkpoint saved: last page %d, %d site row(s), %d known contract(s)",
+                 -(-rep.site_rows // size), rep.site_rows, known)
+
     def fetch(self, expected_date: date | None) -> ScrapeResult:
         """One scrape attempt (overridable in tests)."""
-        return collect_new_rows(self.get_pager(), self.known_for, expected_date, self._previous_day_check)
+        return collect_new_rows(self.get_pager(), self.known_for, expected_date, self._previous_day_check,
+                                resume_planner=self._resume_plan if RESUME_SKIP_ENABLED else None)
 
     def fetch_with_retry(self, expected_date: date | None) -> ScrapeResult | None:
         for attempt, wait in enumerate(CYCLE_BACKOFF_SECONDS, start=1):
@@ -3303,7 +3142,7 @@ class Engine:
 
     # ---- one cycle ------------------------------------------------------
     def scrape_and_sync(self) -> int | None:
-        """scrape -> local store -> market_snapshot -> close finished candle windows.
+        """scrape -> local store -> market_snapshot / symbol_daily_prices.
         Returns the number of NEW trades stored, or None when the scrape failed."""
         started = npt_now()
         expected = None if self.force else started.date()
@@ -3329,14 +3168,10 @@ class Engine:
         self.trade_date = trade_date
         self.last_result = res
         inserted = 0
-        # Windows between the last good scrape and now were not watched live -> partial.
-        # Checked on every successful scrape, not only when rows arrive.
         last_ok = self.store.get_last_ok()
-        mark_gap_partials(self.store, last_ok, res.loaded_at)
-        self.safe(lambda: self._announce_first_windows(last_ok, res.loaded_at), "candle start announcement")
-        stamp = boundary_stamp(res.loaded_at, last_ok)
+        stamp = res.loaded_at
         # Observation interval of the new trades: they appeared after the previous good scrape of this day (or the
-        # open, on the first scrape) and no later than this scrape. See classify_trade.
+        # open, on the first scrape) and no later than this scrape.
         loaded_day = res.loaded_at.astimezone(NPT).date()
         open_dt = at(loaded_day, MARKET_OPEN)
         since = open_dt
@@ -3362,6 +3197,7 @@ class Engine:
                 res.report.warnings.append(f"rows failed validation and were not stored: {bad}")
                 if res.report.status in (ScanStatus.VERIFIED_STABLE, ScanStatus.INCREMENTAL_OK):
                     res.report.status = ScanStatus.UNCERTAIN
+            self.safe(lambda: self._save_resume_checkpoint(trade_date, res.report), "resume checkpoint")
             self._note_scan(res.report, trade_date)
         last = self._resume_point()
         if last:
@@ -3387,37 +3223,14 @@ class Engine:
 
         t_db = time.monotonic()
         self.safe(self.sync_daily, "market_snapshot sync")
-        self.safe(lambda: self.close_windows(npt_now()), "candle close")
         log.info("cycle %s timing | scrape=%.1fs db=%.1fs",
                  res.loaded_at.strftime("%H:%M:%S"), scrape_s, time.monotonic() - t_db)
         return inserted
 
-    def _announce_first_windows(self, last_ok: datetime | None, loaded_at: datetime) -> None:
-        """First good scrape of a trading day after the open: say which windows are skipped and which one is the
-        first complete candle (the next window is awaited, scraping and the daily snapshot go on meanwhile)."""
-        t = loaded_at.astimezone(NPT)
-        d = t.date()
-        if d < NEW_SCHEDULE_FROM or t < at(d, MARKET_OPEN) or t >= at(d, MARKET_CLOSE):
-            return
-        if last_ok is not None and last_ok.astimezone(NPT).date() == d:
-            return
-        late = (t - at(d, MARKET_OPEN)).total_seconds() > BOUNDARY_SLACK_SECONDS
-        parts = []
-        for name, minutes, _col in ALL_TIMEFRAMES:
-            if name == "1d":
-                continue
-            first = first_observable_window(d, minutes, t)
-            parts.append(f"{name}: " + (f"{first[0]:%H:%M}-{first[1]:%H:%M}" if first else "none left today"))
-        ev("CANDLE_WINDOWS_PLANNED", session=SESSION_CONTINUOUS, stage="candles",
-           msg=(f"first scrape {t:%H:%M:%S}: " + ("earlier / in-progress windows are skipped, " if late else "")
-                + "first complete candle -> " + " | ".join(parts)))
-
     def _insert_classified(self, d: date, stamp: datetime, rows: list[TradeRow], since: datetime,
                            loaded_at: datetime, prior_ok: datetime | None) -> int:
         """Store the new trades of `d` with their session_type (see classify_session for the evidence rules). A
-        trade of unknown session (UNCLASSIFIED) never enters a regular candle: the windows it may belong to are
-        flagged partial so they are rebuilt through the recovery path (ambiguous -> estimated / unresolved), and the
-        1d candle is written as an estimate."""
+        trade of unknown session is stored as UNCLASSIFIED (never guessed); it stays part of the daily snapshot."""
         evidenced = self.store.get_meta(f"preopen_published:{d.isoformat()}") == "1"
         pre_max, cont_min = self.store.sequence_bounds(d)
         newest = self.store.last_contract(d)
@@ -3430,13 +3243,10 @@ class Engine:
         for sess, grp in groups.items():
             inserted += self.store.insert_trades(d, stamp, grp, seen_since=since, session_type=sess)
         if groups.get(SESSION_UNCLASSIFIED):
-            for name, minutes, _col in ALL_TIMEFRAMES:
-                self.store.mark_partial(name, bucket_start(stamp, minutes).isoformat())
             ev("SESSION_UNCLASSIFIED", level=logging.WARNING, stage="classification",
                session=SESSION_UNCLASSIFIED, trades=len(groups[SESSION_UNCLASSIFIED]),
                msg="first look at the floorsheet after the open without a pre-open snapshot: these trades may be "
-                   "pre-open or early continuous. They are kept (daily snapshot) but excluded from regular candles; "
-                   "affected windows / the 1d candle are written as estimates")
+                   "pre-open or early continuous. They are kept (daily snapshot) and stored as UNCLASSIFIED")
         elif inserted:
             log.info("stored %s", ", ".join(f"{len(g)} {k}" for k, g in groups.items()))
         return inserted
@@ -3508,18 +3318,15 @@ class Engine:
     def safe(fn: Callable[[], None], what: str) -> None:
         try:
             fn()
-        except CandleSchemaError:
-            raise                                   # fatal by design: never continue with an incompatible table
         except Exception:
             log.exception("%s failed; local data is kept and it will be retried", what)
 
     # ---- market_snapshot ------------------------------------------------
     def _previous_close_seed(self, d: date) -> dict[str, Decimal]:
-        """Closing price before day d (longest selected timeframe), used for symbols that have no
-        snapshot row yet. Cached per day."""
+        """Legacy previous-close seed before day d (market_snapshot row), used for symbols that have no
+        symbol_daily_prices history yet. Cached per day."""
         if d not in self._prev_seed:
-            name = max(TIMEFRAMES, key=lambda t: t[1])[0]
-            self._prev_seed[d] = self.sink.previous_closes(name, to_utc(at(d, MARKET_OPEN)), d)
+            self._prev_seed[d] = self.sink.previous_closes(d)
         return self._prev_seed[d]
 
     # ---- scan bookkeeping -----------------------------------------------
@@ -3553,7 +3360,7 @@ class Engine:
           1. the symbol's latest EARLIER row of symbol_daily_prices: its FINAL close, or - if that day was never
              finalized - its latest price, tagged 'daily_provisional' (days without a row of the symbol are skipped,
              so weekends, holidays and no-trade days never create a zero or an invented price);
-          2. the legacy seed (previous 1d candle close / old market_snapshot price), tagged 'fallback' - used for
+          2. the legacy seed (old market_snapshot price), tagged 'fallback' - used for
              symbols with no history yet, e.g. the first days after this table was introduced;
           3. otherwise unavailable: pct_change stays NULL, it is never computed against zero.
         A provider-published official previous close is NOT read (no verified source, see the report); the engine's
@@ -3616,385 +3423,20 @@ class Engine:
                 continue
             self.finalize_day(d)
 
-    # ---- candles --------------------------------------------------------
-    # Two paths, one persistence rule:
-    #   live path     (_write_live_window): a window that was watched live -> OHLCV from the trades first seen in it.
-    #   recovery path (recover_window)    : a window that was NOT watched live (gap / late start) -> rebuilt from the
-    #                                       trades' observation intervals; ambiguous trades are never guessed.
-    # A window is marked closed ONLY after its candles are committed to PostgreSQL (sink.upsert_candles returns
-    # after COMMIT). Failures are recorded in window_state and retried; nothing is ever closed without a candle.
-    def _day_is_confirmed(self, d: date) -> bool:
-        c = self._day_confirmed.get(d)
-        if c is None:
-            c = self.store.get_meta(f"confirmed:{d.isoformat()}") == "1"
-        return bool(c)
-
-    def _day_intervals(self, d: date) -> list[TradeInterval]:
-        """Every trade of the day with its parsed observation interval (cached until the day's trades change)."""
-        sig = self.store.day_signature(d)
-        cached = self._interval_cache.get(d)
-        if cached and cached[0] == sig:
-            return cached[1]
-        open_dt, pre_dt = at(d, MARKET_OPEN), at(d, PREOPEN_START)
-        out: list[TradeInterval] = []
-        for symbol, ord_, rate_c, qty, amount_c, seen_at, seen_since, session in self.store.day_trade_rows(d):
-            if session == SESSION_PRE_OPEN:
-                continue                    # pre-open trades never take part in a regular window
-            hi = datetime.fromisoformat(seen_at)
-            lo = datetime.fromisoformat(seen_since) if seen_since else open_dt     # unknown interval = whole day
-            if session != SESSION_CONTINUOUS:
-                # UNCLASSIFIED / NULL: the trade may be a pre-open one, so its interval reaches back before the open:
-                # it overlaps the window it was seen in AND reaches outside it -> ambiguous, never counted exactly.
-                lo, session = pre_dt, SESSION_UNCLASSIFIED
-            out.append(TradeInterval(symbol, ord_, rate_c, qty, amount_c, min(lo, hi), hi, session))
-        self._interval_cache[d] = (sig, out)
-        return out
-
-    @staticmethod
-    def _on_time_status(start: datetime, end: datetime, now: datetime) -> str:
-        """'live' when written within LIVE_WRITE_GRACE_SECONDS of its due time (the last window is due at the final
-        cut-off), 'recovered' when written later (retry after a database error, startup, reconciliation)."""
-        due = end
-        if end.time() == MARKET_CLOSE:
-            due = max(end, at(start.date(), dtime(FINAL_WINDOWS_CLOSE_HOUR, FINAL_WINDOWS_CLOSE_MINUTE)))
-        return STATUS_LIVE if (now - due).total_seconds() <= LIVE_WRITE_GRACE_SECONDS else STATUS_RECOVERED
-
-    def _due_windows(self, d: date, now: datetime, final: bool):
-        """(name, column, start, end) of every window of day d that has ended (the last window / the 1d window
-        wait for the post-close scrapes unless final)."""
-        final_cutoff = at(d, dtime(FINAL_WINDOWS_CLOSE_HOUR, FINAL_WINDOWS_CLOSE_MINUTE))
-        for name, minutes, column in TIMEFRAMES:
-            for start, end in window_schedule(d, minutes):
-                if end > now:
-                    continue
-                if end.time() == MARKET_CLOSE and now < final_cutoff and not final:
-                    continue
-                yield name, column, start, end
-
-    def _persist(self, timeframe: str, label: str, rows: list[dict]) -> bool:
-        """Commit candles. False (state recorded, window left open) on any database error."""
-        try:
-            self.sink.upsert_candles(rows)
-        except CandleSchemaError:
-            raise
-        except Exception as exc:
-            log.error("PostgreSQL write FAILED for %s %s (%d row(s)): %s - the window stays OPEN and is retried "
-                      "next cycle / at the end of the session", timeframe, label[11:16], len(rows), exc)
-            self.store.set_window_state(timeframe, label, "write_failed", reason="postgres_write_failed",
-                                        error=str(exc)[:500])
-            return False
-        return True
-
-    def _previous_prices(self, timeframe: str, start: datetime, label: str) -> dict[str, Decimal] | None:
-        try:
-            return self.sink.previous_closes(timeframe, to_utc(start), start.date())
-        except CandleSchemaError:
-            raise
-        except Exception as exc:
-            log.error("PostgreSQL read FAILED (previous closes) for %s %s: %s - window stays OPEN",
-                      timeframe, label[11:16], exc)
-            self.store.set_window_state(timeframe, label, "write_failed", reason="postgres_read_failed",
-                                        error=str(exc)[:500])
-            return None
-
-    def _pend(self, timeframe: str, label: str, reason: str, fingerprint: str | None) -> WriteResult:
-        prior = self.store.get_window_state(timeframe, label)
-        self.store.set_window_state(timeframe, label, "pending", reason=reason, fingerprint=fingerprint)
-        (log.warning if not prior or prior["reason"] != reason else log.debug)(
-            "candles %s %s PENDING recovery: %s (retried when new source data arrives)", timeframe, label[11:16], reason)
-        return WriteResult("pending", reason=reason)
-
-    def _run_window(self, name: str, column: str, start: datetime, end: datetime, now: datetime) -> WriteResult:
-        try:
-            return self.write_window(name, column, start, start.isoformat(), end=end, now=now)
-        except CandleSchemaError:
-            raise
-        except Exception as exc:
-            log.exception("candle window %s %s failed unexpectedly; it stays open", name, start.strftime("%H:%M"))
-            self.store.set_window_state(name, start.isoformat(), "write_failed", reason="unexpected_error",
-                                        error=str(exc)[:500])
-            return WriteResult("failed", reason="unexpected_error")
-
-    def close_windows(self, now: datetime, final: bool = False) -> ReconcileSummary:
-        """Write every window that has ended and is not closed yet. Open windows are retried every cycle: failed
-        writes always, partial / pending ones only when their source data changed (see recover_window). The first
-        database failure ends the pass (the remaining windows stay open and are retried next cycle)."""
-        summary = ReconcileSummary("cycle")
-        if self.sink is None:
-            return summary
-        for d in self.store.dates_with_trades():
-            if d < NEW_SCHEDULE_FROM:
-                continue            # built on the old 11:00 grid when it was live; never rebuilt on the new grid
-            for name, column, start, end in self._due_windows(d, now, final):
-                if self.store.is_closed(name, start.isoformat()):
-                    continue
-                if column != "bucket1d" and not RECOVER_UNOBSERVED_WINDOWS \
-                        and self.store.is_skipped(name, start.isoformat()):
-                    continue                    # not observed from start to end: deliberately without a candle
-                res = self._run_window(name, column, start, end, now)
-                summary.add(res)
-                if res.outcome == "failed":
-                    log.warning("database unavailable: remaining open windows are retried next cycle")
-                    return summary
-        return summary
-
-    def write_window(self, timeframe: str, column: str, start: datetime, label: str,
-                     end: datetime | None = None, now: datetime | None = None) -> WriteResult:
-        """Write ONE window. Watched live -> live path. Flagged partial (gap / late start) -> recovery path. Never
-        closes a window without its candles being committed."""
-        now = now or npt_now()
-        minutes = next(m for n, m, _c in ALL_TIMEFRAMES if n == timeframe)
-        end = end or window_end(start, minutes)
-        if column != "bucket1d" and not RECOVER_UNOBSERVED_WINDOWS and self.store.is_skipped(timeframe, label):
-            return WriteResult("skipped", reason="not_fully_observed")      # never a partial / estimated / flat candle
-        if column != "bucket1d" and self.store.is_partial(timeframe, label):
-            return self.recover_window(timeframe, column, start, end, label, now)
-        return self._write_live_window(timeframe, column, start, end, label, now)
-
-    def _write_live_window(self, timeframe: str, column: str, start: datetime, end: datetime, label: str,
-                           now: datetime) -> WriteResult:
-        daily = column == "bucket1d"
-        status = self._on_time_status(start, end, now)
-        if daily and self.store.day_has_partial(start.date()):
-            # The 1d bar always uses ALL trades of the day, so gaps do not change its numbers - unless the trade list
-            # itself is unconfirmed (then it is an estimate).
-            status = STATUS_ESTIMATED if not self._day_is_confirmed(start.date()) else (
-                STATUS_RECOVERED if status == STATUS_LIVE else status)
-        if daily and self.store.day_has_unclassified(start.date()):
-            # Some trades of the day could not be placed in a session (no pre-open snapshot): they are excluded from
-            # the continuous 1d candle, so it is a lower bound - an estimate, never presented as exact.
-            status = STATUS_ESTIMATED
-        estimated = status == STATUS_ESTIMATED and daily
-        candle_start = to_utc(start)
-        rows: list[dict] = []
-        traded: set[str] = set()
-        for symbol, o, h, l, c, vol, amt, n in self.store.window_stats_counted(column, label):
-            traded.add(symbol)
-            rows.append({
-                "stock_symbol": symbol, "timeframe": timeframe, "candle_start": candle_start,
-                "open": _money(o), "high": _money(h), "low": _money(l), "close": _money(c), "volume": vol,
-                "candle_status": status, "is_estimated": estimated, "source_trade_count": n,
-            })
-
-        # Watched live and no trade: flat candle (volume 0) at the previous price. Today's last traded
-        # price wins over an older candle close.
-        previous = self._previous_prices(timeframe, start, label)
-        if previous is None:
-            return WriteResult("failed", reason="postgres_read_failed")
-        previous.update({s: _money(rc) for s, rc in
-                         self.store.last_rates_before(start.date(), start.isoformat()).items()})
-        flat = 0
-        unpriced = self.store.unpriced_symbols(start.date(), start.isoformat()) if not daily else set()
-        for symbol, prev_close in previous.items():
-            if symbol in traded or symbol in unpriced:
-                continue
-            flat += 1
-            rows.append({
-                "stock_symbol": symbol, "timeframe": timeframe, "candle_start": candle_start,
-                "open": prev_close, "high": prev_close, "low": prev_close, "close": prev_close, "volume": 0,
-                "candle_status": status, "is_estimated": estimated, "source_trade_count": 0,
-            })
-        if not rows:
-            return self._pend(timeframe, label, "no_symbols_to_write", None)
-        if not self._persist(timeframe, label, rows):
-            return WriteResult("failed", reason="postgres_write_failed")
-        self.store.mark_closed(timeframe, label)              # only now: the candles are committed
-        self.store.set_window_state(timeframe, label, "closed", candle_status=status, written=len(rows))
-        log.info("candles %s %s closed [%s]: %d traded, %d flat", timeframe, start.strftime("%H:%M"), status,
-                 len(traded), flat)
-        ev("WINDOW_CLOSED", session=SESSION_CONTINUOUS, stage="candles", window=(start, end), timeframe=timeframe,
-           candle_status=status, rows=len(rows))
-        return WriteResult("closed", status=status, written=len(rows),
-                           estimated_rows=len(rows) if estimated else 0)
-
-    def recover_window(self, timeframe: str, column: str, start: datetime, end: datetime, label: str,
-                       now: datetime) -> WriteResult:
-        """Recovery path for a window that was not watched live. Replaces the old 'skip + mark closed' behaviour.
-        Retried only when the window's source data changed (window_fingerprint), after a database failure, or by
-        reconcile_candles when PostgreSQL does not hold it."""
-        day = start.date()
-        last_ok = self.store.get_last_ok()
-        if last_ok is None or last_ok < end:
-            # No good scrape has happened since the window ended (e.g. startup recovery runs BEFORE the first scrape of
-            # the new run): trades of the window may still be undiscovered, so nothing is written - a flat candle
-            # here would claim 'no trades' for time nobody observed. Retried every cycle until a scrape has run.
-            log.info("candles %s %s not recoverable yet: no good scrape since the window ended (awaiting scrape)",
-                     timeframe, start.strftime("%H:%M"))
-            return WriteResult("pending", reason="awaiting_scrape")
-        fp = self.store.window_fingerprint(day, start.isoformat(), end.isoformat())
-        st = self.store.get_window_state(timeframe, label)
-        if st and st["state"] in ("incomplete", "pending") and st["fingerprint"] == fp:
-            return WriteResult("skipped", reason=st["reason"] or "", unresolved=st["symbols_unresolved"])
-        trades = self._day_intervals(day)
-        if not trades:
-            return self._pend(timeframe, label, "no_source_trades", fp)
-        previous = self._previous_prices(timeframe, start, label)
-        if previous is None:
-            return WriteResult("failed", reason="postgres_read_failed")
-        res = build_recovery_candles(timeframe, start, end, trades, previous, self._day_is_confirmed(day))
-        log.info("recovery %s %s: %s | inside_trades=%d ambiguous_trades=%d exact=%d estimated=%d flat=%d "
-                 "unattributable=%d", timeframe, start.strftime("%H:%M"), res.category, res.n_inside,
-                 res.n_ambiguous, len(res.exact), len(res.estimated), len(res.flat), len(res.unresolved))
-        if res.rows and not self._persist(timeframe, label, res.rows):
-            return WriteResult("failed", reason="postgres_write_failed")
-        est_rows = sum(1 for r in res.rows if r["is_estimated"])
-        status = STATUS_ESTIMATED if est_rows else (STATUS_RECOVERED if res.rows else None)
-        if res.unresolved:
-            self.store.set_window_state(timeframe, label, "incomplete", candle_status=status,
-                                        reason="ambiguous_attribution", fingerprint=fp, written=len(res.rows),
-                                        unresolved=len(res.unresolved))
-            log.warning("candles %s %s INCOMPLETE: %d symbol(s) have only trades seen after missed scrapes, so their "
-                        "candle cannot be attributed to this window without guessing (e.g. %s); %d candle(s) written",
-                        timeframe, start.strftime("%H:%M"), len(res.unresolved), ", ".join(sorted(res.unresolved)[:8]),
-                        len(res.rows))
-            return WriteResult("incomplete", status=status, written=len(res.rows), estimated_rows=est_rows,
-                               unresolved=len(res.unresolved), reason="ambiguous_attribution")
-        if not res.rows:
-            return self._pend(timeframe, label, "no_symbols_to_write", fp)
-        self.store.mark_closed(timeframe, label)              # only now: the candles are committed
-        self.store.set_window_state(timeframe, label, "closed", candle_status=status, fingerprint=fp,
-                                    written=len(res.rows))
-        log.info("candles %s %s RECOVERED [%s]: %d candle(s) written (%d estimated)", timeframe,
-                 start.strftime("%H:%M"), status, len(res.rows), est_rows)
-        ev("WINDOW_CLOSED", session=SESSION_CONTINUOUS, stage="recovery", window=(start, end), timeframe=timeframe,
-           candle_status=status, rows=len(res.rows), recovered="yes")
-        return WriteResult("closed", status=status, written=len(res.rows), estimated_rows=est_rows)
-
-    def reconcile_candles(self, reason: str, final: bool = False, now: datetime | None = None) -> ReconcileSummary:
-        """Compare EVERY expected window (window_schedule) of every stored trading day with PostgreSQL and recover
-        what is missing. PostgreSQL is the source of truth: a window that SQLite calls closed but PostgreSQL lacks
-        is reopened; one that PostgreSQL holds is adopted (marked closed) and never rewritten. Idempotent: running it
-        again changes nothing once everything is accounted for."""
-        summary = ReconcileSummary(reason)
-        if self.sink is None:
-            log.info("candle reconciliation [%s] skipped: no database", reason)
-            return summary
-        now = now or npt_now()
-        for d in self.store.dates_with_trades():
-            if d < NEW_SCHEDULE_FROM:
-                continue
-            due = list(self._due_windows(d, now, final))
-            if not due:
-                continue
-            try:
-                presence = self.sink.candle_presence(sorted({n for n, _c, _s, _e in due}),
-                                                     to_utc(at(d, MARKET_OPEN)), to_utc(at(d, MARKET_CLOSE)))
-            except CandleSchemaError:
-                raise
-            except Exception as exc:
-                log.error("candle reconciliation [%s] %s: PostgreSQL unreachable (%s); %d window(s) UNVERIFIED, "
-                          "their recovery state is kept", reason, d, exc, len(due))
-                summary.expected += len(due)
-                summary.unverified += len(due)
-                summary.db_unavailable = True
-                continue
-            for name, column, start, end in due:
-                label = start.isoformat()
-                summary.expected += 1
-                st = self.store.get_window_state(name, label)
-                have = presence.get((name, to_utc(start)))
-                if have and have[0] > 0:
-                    summary.present += 1
-                    if st and st["state"] == "incomplete":                 # in the database, but not for every symbol
-                        res = self._run_window(name, column, start, end, now)
-                        if res.outcome == "closed":
-                            summary.add(res)
-                        elif res.outcome == "failed":
-                            summary.write_failures += 1
-                        else:
-                            summary.incomplete += 1
-                        continue
-                    if not self.store.is_closed(name, label):
-                        self.store.mark_closed(name, label)
-                        log.info("candles %s %s already in PostgreSQL (%d row(s), %d estimated): marked closed locally",
-                                 name, start.strftime("%H:%M"), have[0], have[1])
-                    cs = st["candle_status"] if st and st["state"] == "closed" else None
-                    if cs == STATUS_ESTIMATED:
-                        summary.estimated += 1
-                    elif cs == STATUS_RECOVERED:
-                        summary.recovered += 1
-                    elif cs == STATUS_LIVE:
-                        summary.live += 1
-                    else:
-                        summary.adopted += 1
-                    continue
-                if column != "bucket1d" and not RECOVER_UNOBSERVED_WINDOWS and self.store.is_skipped(name, label):
-                    summary.skipped += 1        # accounted for: skipped on purpose, there is nothing to recover
-                    continue
-                summary.missing += 1
-                if self.store.is_closed(name, label):
-                    log.warning("candles %s %s are marked closed locally but MISSING in PostgreSQL: reopening",
-                                name, start.strftime("%H:%M"))
-                    self.store.reopen_window(name, label)
-                else:
-                    log.warning("candles %s %s %s are MISSING in PostgreSQL: recovering", name, d,
-                                start.strftime("%H:%M"))
-                self.store.clear_retry_gate(name, label)       # PostgreSQL lacks it: re-run, whatever was decided before
-                res = self._run_window(name, column, start, end, now)
-                summary.add(res)
-        accounted = summary.live + summary.recovered + summary.estimated + summary.adopted + summary.incomplete \
-            + summary.pending + summary.write_failures + summary.unverified + summary.skipped
-        log.log(logging.WARNING if (summary.incomplete or summary.pending or summary.write_failures
-                                    or summary.unverified) else logging.INFO, summary.line())
-        if accounted != summary.expected:
-            log.error("candle reconciliation [%s]: %d expected window(s) but only %d accounted for", reason,
-                      summary.expected, accounted)
-        return summary
-
-    def end_of_session_reconciliation(self) -> ReconcileSummary:
-        """Final pass of the day: reconcile, and retry after database errors (RECONCILE_RETRY_WAITS_SECONDS)."""
-        summary = self.reconcile_candles("end-of-session", final=True)
-        for wait in RECONCILE_RETRY_WAITS_SECONDS:
-            if not summary.needs_retry:
-                break
-            log.warning("end-of-session reconciliation hit database errors (%d write failure(s), unreachable=%s); "
-                        "retrying in %ss", summary.write_failures, summary.db_unavailable, wait)
-            interruptible_sleep(wait)
-            summary = self.reconcile_candles("end-of-session (retry)", final=True)
-        if summary.needs_retry:
-            log.error("END-OF-SESSION RECONCILIATION INCOMPLETE: windows stay open with their recovery state; they "
-                      "are retried by the next run (startup recovery)")
-        return summary
-
-    def _upgrade_daily_after_verify(self) -> None:
-        """A 1d candle written 'estimated' because the day was unconfirmed is rewritten once the completeness check
-        confirmed the day (it is rebuilt from all trades, so only its status changes)."""
-        for d in self.store.dates_with_trades():
-            if d < NEW_SCHEDULE_FROM or not self._day_is_confirmed(d) or self.store.day_has_unclassified(d):
-                continue            # (an unclassified day stays an estimate: confirming completeness does not fix that)
-            for start, _end in window_schedule(d, SESSION_MINUTES):
-                st = self.store.get_window_state("1d", start.isoformat())
-                if st and st["state"] == "closed" and st["candle_status"] == STATUS_ESTIMATED:
-                    self.store.reopen_window("1d", start.isoformat())
-
-    def _mark_restart_gap(self) -> None:
-        """Startup: the engine was not running between the last good scrape and now. Flag those windows partial NOW,
-        before the first scrape, so recovery never mistakes 'not watched' for 'no trades'."""
-        if self.force:
-            return
-        now = npt_now()
-        last_ok = self.store.get_last_ok()
-        if last_ok is not None and now >= at(now.date(), MARKET_OPEN):
-            mark_gap_partials(self.store, last_ok, now)
-
     # ---- main loop ------------------------------------------------------
     def settle_old_days(self) -> None:
         """Startup recovery: push anything left over from earlier runs (crash, Postgres outage, late GitHub start).
-        The SQLite snapshot is already restored; windows between the last good scrape and now are flagged, then every
-        expected candle is compared with PostgreSQL and recovered BEFORE live processing continues."""
+        The SQLite snapshot is already restored; pending daily rows are synchronized BEFORE live processing continues."""
         set_log_context(stage="recovery")
-        ev("RECOVERY_STARTED", msg="startup recovery: restart gap, pending PostgreSQL sync, window reconciliation")
-        self.safe(self._mark_restart_gap, "restart gap detection")
+        ev("RECOVERY_STARTED", msg="startup recovery: pending PostgreSQL sync, daily price finalization")
         self.safe(self.sync_daily, "market_snapshot sync")
         self.safe(self.finalize_pending_days, "daily price finalization")
-        self.safe(lambda: self.close_windows(npt_now()), "candle close")
-        self.safe(lambda: self.reconcile_candles("startup"), "startup candle reconciliation")
-        ev("RECOVERY_COMPLETED", msg="startup recovery finished (open windows keep their recovery state)")
+        ev("RECOVERY_COMPLETED", msg="startup recovery finished")
 
     def verify_day(self) -> None:
         """Completeness check after the close: re-read the WHOLE floorsheet (up to FINAL_VERIFY_ATTEMPTS times) and
-        compare with the local store. Missing trades are logged as a WARNING and stored; the 1d candle and the daily
-        price are then rebuilt from them. The day is CONFIRMED when a full walk is verified_stable, or when two
+        compare with the local store. Missing trades are logged as a WARNING and stored; the daily
+        price is then rebuilt from them. The day is CONFIRMED when a full walk is verified_stable, or when two
         consecutive full walks with a stable As-of list exactly the same contracts (the provider has no snapshot id,
         so reproducibility is the strongest evidence available). Otherwise the day stays unresolved and is reported."""
         d = self.trade_date
@@ -4056,10 +3498,6 @@ class Engine:
             self._insert_late(d, missing)       # time unknown: whole day; session by sequence bracket or UNCLASSIFIED
             seen.update(r.contract_no for r in missing)
             res.report.backfilled = len(missing)
-            for name, minutes, column in TIMEFRAMES:           # the 1d candle must include the late trades
-                if column == "bucket1d":
-                    for start, _end in window_schedule(d, minutes):
-                        self.store.reopen_window(name, start.isoformat())
             log.warning("COMPLETENESS WARNING %s: site has %d trades (max SN %d, last contract %s) but the local "
                         "store had %d -> %d trade(s) were MISSING and are now stored (first missing contract %s)",
                         d, site_total, site_max_sn, site_last, stored_before, len(missing),
@@ -4087,21 +3525,17 @@ class Engine:
         set_log_context(stage="finalization")
         if verify and not self.force:
             self.safe(self.verify_day, "completeness check")
-        ev("DATABASE_SYNC_STARTED", msg="daily snapshot / prices / final candle windows / reconciliation")
-        summary: list[ReconcileSummary] = []
+        ev("DATABASE_SYNC_STARTED", msg="daily snapshot / prices")
         self.safe(self.sync_daily, "market_snapshot sync")
         self.safe(self.finalize_pending_days, "daily price finalization")
-        self.safe(self._upgrade_daily_after_verify, "1d candle status upgrade")
-        self.safe(lambda: self.close_windows(npt_now(), final=True), "final candle close")
-        self.safe(lambda: summary.append(self.end_of_session_reconciliation()), "end-of-session candle reconciliation")
         try:
             pending_daily = self.sink is not None and not self.force and bool(self.store.unsynced_dates())
         except Exception:
             pending_daily = True
-        ok = bool(summary) and not summary[0].needs_retry and not pending_daily
+        ok = not pending_daily
         ev("DATABASE_SYNC_COMPLETED" if ok else "DATABASE_SYNC_INCOMPLETE",
            level=logging.INFO if ok else logging.ERROR,
-           msg="all windows / daily rows are in PostgreSQL" if ok else
+           msg="all daily rows are in PostgreSQL" if ok else
            "pending synchronization is kept in SQLite and is retried by the next run")
         self.browser.close()
         self.pager = None
@@ -4210,8 +3644,6 @@ class Engine:
             ev("PREOPEN_DATA_CHECK", attempt=attempts, msg=f"deadline {deadline:%H:%M:%S}")
             try:
                 inserted = self.scrape_and_sync()
-            except CandleSchemaError:
-                raise
             except Exception as exc:
                 log.exception("pre-open scrape raised")
                 inserted, outcome = None, "failed"
@@ -4231,7 +3663,7 @@ class Engine:
                     self._note(f"pre-open data found at check {attempts}: {pre['trades']} trade(s)")
                     ev("PREOPEN_DATA_STORED", trades=pre["trades"], symbols=pre["symbols"],
                        first_contract=pre["first_contract"], last_contract=pre["last_contract"],
-                       by_session=counts, msg="stored as PRE_OPEN; excluded from every regular candle")
+                       by_session=counts, msg="stored as PRE_OPEN")
                     return "stored"
                 # today's rows exist but none was stored as PRE_OPEN (e.g. a replay / the page already holds rows
                 # read after the open): not a pre-open retrieval; carry on
@@ -4280,14 +3712,12 @@ class Engine:
 
     # ---- one daily cycle -------------------------------------------------
     def run_session(self, once: bool = False) -> None:
-        """One daily cycle, from ANY start time (the NEPSE timetable, never the start time, defines the sessions;
-        the start time only decides which window is the first complete one - see first_observable_window):
+        """One daily cycle, from ANY start time (the NEPSE timetable, never the start time, defines the sessions):
 
           before 10:52   sleep with nothing open -> open resources 90s ahead -> startup recovery -> 10:52 pre-open
                          fetch (stored PRE_OPEN) -> idle -> 11:00
           10:52-11:00    startup recovery -> immediate pre-open fetch (already stored rows are never duplicated) -> 11:00
-          11:00-15:05    startup recovery -> market-day check -> regular loop; windows not observed from their
-                         start are skipped (RECOVER_UNOBSERVED_WINDOWS=True brings back the old recovery path)
+          11:00-15:05    startup recovery -> market-day check -> regular loop
           after 15:05    catch-up scrape + completeness check + finalization
         Then: finalize, synchronize, mark the cycle done, (the caller releases the resources)."""
         today = npt_now().date()
@@ -4319,14 +3749,6 @@ class Engine:
             self._done_dates.add(today)
             ev("CYCLE_ALREADY_DONE", msg=f"cycle_done marker found for {today}; nothing to repeat")
             return
-        if self.sink is not None:
-            try:
-                self.sink.ensure_candle_schema()            # fail clearly on an incompatible market_candles table
-            except CandleSchemaError:
-                raise
-            except Exception as exc:
-                log.warning("market_candles metadata check deferred (database unreachable: %s); candle writes "
-                            "re-check it and stay open until it succeeds", exc)
         self.settle_old_days()
 
         last = self._resume_point()
@@ -4355,8 +3777,7 @@ class Engine:
 
         set_log_context(stage="continuous", session=SESSION_CONTINUOUS)
         ev("CONTINUOUS_SESSION_STARTED", force=self.force, db=self.sink is not None,
-           msg="floorsheet engine running" + ("" if npt_now() < open_dt + timedelta(seconds=30) else
-                                              " (late start: windows not observed from their start are skipped)"))
+           msg="floorsheet engine running")
         phase = None
         while True:
             if not self.force and npt_now() >= close_dt:
@@ -4367,8 +3788,6 @@ class Engine:
                 log.info("phase: %s", phase.value)    # regular -> finalization at 15:00: scraping continues to 15:05
             try:
                 self.run_cycle()
-            except CandleSchemaError:
-                raise
             except Exception:
                 log.exception("unexpected error in cycle; continuing")
             self.safe(self.store.maybe_snapshot, "local cache snapshot")
@@ -4428,7 +3847,7 @@ class Engine:
                 failed = False
                 try:
                     self.run_session(once)
-                except (KeyboardInterrupt, CandleSchemaError):
+                except KeyboardInterrupt:
                     raise
                 except Exception:
                     log.exception("daily cycle failed; resources are released and reopened on the retry")
@@ -4551,14 +3970,13 @@ class ProcessLock:
 
 
 def main() -> int:
-    global TIMEFRAMES
+    global RESUME_SKIP_ENABLED
     parser = argparse.ArgumentParser(description="NEPSE live floorsheet engine")
     parser.add_argument("--no-db", action="store_true", help="do not touch PostgreSQL (scrape + local store only)")
     parser.add_argument("--force", action="store_true", help="ignore trading-day / market-hours gating (testing)")
     parser.add_argument("--once", action="store_true", help="run a single cycle and finish")
     parser.add_argument("--local-db", default=str(LOCAL_DB_PATH), help="path of the local SQLite file")
-    parser.add_argument("--timeframes", default=",".join(t[0] for t in TIMEFRAMES),
-                        help="candle timeframes to write, comma separated (15m, 1h, 1d)")
+    parser.add_argument("--timeframes", default=None, help=argparse.SUPPRESS)   # deprecated no-op: kept so existing launch commands do not break
     parser.add_argument("--single-day", action="store_true",
                         help="run today's cycle only, then exit (same as --mode github)")
     parser.add_argument("--mode", choices=("auto", "persistent", "github"),
@@ -4575,14 +3993,17 @@ def main() -> int:
                              "their answers into _debug/provider_probe.json, then exit (no database is touched)")
     parser.add_argument("--verify-snapshot", action="store_true",
                         help="only run integrity_check on the CI cache snapshot (exit 0 = clean single file) and exit")
+    parser.add_argument("--no-resume-skip", action="store_true",
+                        help="never skip stored pages: every deep walk reads every page from page 1 (the behaviour "
+                             "before the smart resume existed; same as FLOORSHEET_RESUME_SKIP=0)")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
-    try:
-        TIMEFRAMES = parse_timeframes(args.timeframes)
-    except ValueError as e:
-        parser.error(str(e))
+    if args.no_resume_skip:
+        RESUME_SKIP_ENABLED = False
 
     setup_logging(args.log_level)
+    if args.timeframes is not None:
+        log.warning("--timeframes is ignored: candle generation was removed from this scraper")
     if args.verify_snapshot:
         snap = default_snapshot_path(args.local_db)
         ok, detail = verify_sqlite_file(snap, full=True)
@@ -4608,9 +4029,6 @@ def main() -> int:
     rc = 0
     try:
         engine.run(once=args.once, single_day=github, max_wait_minutes=args.max_wait_minutes)
-    except CandleSchemaError as exc:
-        log.critical("FATAL: %s", exc)
-        rc = 2
     except KeyboardInterrupt:
         ev("ENGINE_SHUTDOWN", stage="shutdown", level=logging.WARNING,
            msg="stopped by user / signal: closing the local store first, then PostgreSQL and the browser")
