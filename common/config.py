@@ -25,6 +25,13 @@ class Settings(BaseSettings):
     DB_POOL_RECYCLE: int = 1800
     DB_ECHO: bool = False
 
+    # LLM (OpenAI-compatible chat completions API)
+    FREELLM_API_KEY: str = ""
+    FREELLM_BASE_URL: str = "https://freellmapi-tsk8.onrender.com/v1"
+    FREELLM_MODEL: str = "auto"
+    LLM_TIMEOUT: int = 120
+    LLM_RETRIES: int = 4
+
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
