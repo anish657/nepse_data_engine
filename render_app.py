@@ -29,7 +29,6 @@ SUPERVISOR = ROOT / "scripts" / "main.py"
 log = logging.getLogger("render_app")
 
 engine_process: subprocess.Popen | None = None
-signal_process: subprocess.Popen | None = None
 restart_task: asyncio.Task | None = None
 stopping = False
 
@@ -66,22 +65,9 @@ def _start_engine() -> subprocess.Popen:
     )
 
 
-def _start_signal_calculator() -> subprocess.Popen:
-    script = ROOT / "signal_calculator" / "Signal_calculator.py"
-    if not script.is_file():
-        raise RuntimeError(f"Signal calculator not found: {script}")
-    log.info("Starting technical signal calculator in persistent mode")
-    return subprocess.Popen(
-        [sys.executable, str(script), "--run"],
-        cwd=str(ROOT),
-        env=_runtime_env(),
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
 
 async def _supervise() -> None:
-    global engine_process, signal_process
+    global engine_process
     while not stopping:
         if engine_process is None or engine_process.poll() is not None:
             if engine_process is not None:
@@ -97,19 +83,6 @@ async def _supervise() -> None:
                 await asyncio.sleep(30)
                 continue
 
-        if signal_process is None or signal_process.poll() is not None:
-            if signal_process is not None:
-                log.error("Signal calculator exited with code %s; restarting in 15 seconds",
-                          signal_process.returncode)
-            await asyncio.sleep(15)
-            if stopping:
-                break
-            try:
-                signal_process = _start_signal_calculator()
-            except Exception:
-                log.exception("Could not start signal calculator")
-                await asyncio.sleep(30)
-                continue
         await asyncio.sleep(5)
 
 
@@ -251,10 +224,9 @@ def _start_ipo_scheduler() -> BackgroundScheduler:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine_process, signal_process, restart_task, stopping, ipo_scheduler
+    global engine_process, restart_task, stopping, ipo_scheduler
     stopping = False
     engine_process = _start_engine()
-    signal_process = _start_signal_calculator()
     ipo_scheduler = _start_ipo_scheduler()
     restart_task = asyncio.create_task(_supervise())
     try:
@@ -272,14 +244,12 @@ async def lifespan(_: FastAPI):
                 pass
         if engine_process:
             await asyncio.to_thread(_stop_process_group, engine_process)
-        if signal_process:
-            await asyncio.to_thread(_stop_process_group, signal_process)
 
 
 app = FastAPI(title="NEPSE Data Engine", version="1.0.0", lifespan=lifespan)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def home():
     return {
         "service": "NEPSE Data Engine",
@@ -298,17 +268,14 @@ async def healthz():
 @app.get("/status")
 async def status():
     scraper_running = engine_process is not None and engine_process.poll() is None
-    signal_running = signal_process is not None and signal_process.poll() is None
     payload = {
         "api": "online",
         "scraper_supervisor": "running" if scraper_running else "stopped",
-        "signal_calculator": "running" if signal_running else "stopped",
         "scraper_pid": engine_process.pid if scraper_running else None,
-        "signal_pid": signal_process.pid if signal_running else None,
         "ipo_scheduler": "running" if ipo_scheduler and ipo_scheduler.running else "stopped",
         "ipo_last_run_at": ipo_last_run_at,
         "ipo_last_status": ipo_last_status,
         "ipo_last_error": ipo_last_error,
     }
-    healthy = scraper_running and signal_running
+    healthy = scraper_running
     return JSONResponse(payload, status_code=200 if healthy else 503)
