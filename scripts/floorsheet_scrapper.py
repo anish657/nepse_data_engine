@@ -28,8 +28,11 @@ SQLite file, and pushes PostgreSQL tables (create them with market_tables.sql fi
                      HIGHEST contract number (the execution sequence), never the last row a page returned. Whole-day
                      figures (pre-open included), like market_snapshot. See Engine._previous_for for the
                      source-of-truth hierarchy and Engine.finalize_day for finalization.
-  * pre-open record  the PRE_OPEN rows stay in the local SQLite `trades` table (LocalStore.preopen_summary); no
-                     PostgreSQL table is added for them.
+  * pre-open record  the PRE_OPEN rows are in the local SQLite `trades` table (LocalStore.preopen_summary), marked by
+                     session_type there and in the PostgreSQL backup below.
+  * floorsheet_trades / floorsheet_meta  durable backup of every individual trade and of the recovery markers
+                     (floorsheet_backup.py, db/migrations/001_floorsheet_backup.sql). SQLite stays the working
+                     database; after a restart it is rebuilt from these tables where rows are missing.
 
 Session classification (the floorsheet has NO trade time and NO session field - see classify_session)
   - first seen by a scrape read before 11:00                          -> PRE_OPEN
@@ -96,7 +99,8 @@ Behaviour
     the browser is restarted and scraping resumes from the stored contracts / SN.
   - Any failure: 3 attempts with 2s / 4s / 8s backoff (browser restarted), then the cycle is
     skipped and the loop goes on. A failed cycle never touches market_snapshot.
-  - Postgres down? Data stays in SQLite flagged unsynced and is pushed on a later cycle.
+  - Postgres down? Data stays in SQLite flagged unsynced (pg_synced / daily_synced) and is pushed on a later cycle.
+    Trades not yet backed up are never purged.
   - Started after 15:05 on a trading day? One catch-up scrape reads the full floorsheet, then the
     daily snapshot / prices are written. Started late in the session? Same, from the first scrape.
   - After 15:05 NPT a completeness check re-reads the whole floorsheet, logs a WARNING for every
@@ -145,6 +149,8 @@ from zoneinfo import ZoneInfo
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(1, str(Path(__file__).resolve().parent))
+import floorsheet_backup
 from bs4 import BeautifulSoup
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -220,6 +226,9 @@ PREOPEN_LOG_EVERY = 4                          # log every n-th "still delayed" 
 
 # Postgres
 BULK_PAGE_SIZE = 1000              # rows per INSERT statement
+FULL_WALK_MAX_ATTEMPTS = 3         # after a restore: failed full reconciliation walks before going back to incremental
+BACKUP_RETRY_SECONDS = 300         # persistent mode: retry a pending trade backup this often between sessions
+BACKUP_SHUTDOWN_BUDGET_SECONDS = 10   # time for one last backup while releasing resources / on SIGTERM
 
 # Scan validation (ScanValidator) and the post-close reconciliation
 REPEATED_PAGE_OVERLAP = 0.9        # a page sharing >= this share of its contracts with the page before it is a repeated page
@@ -908,6 +917,10 @@ class LocalStore:
             self.con.execute("ALTER TABLE trades ADD COLUMN seen_since TEXT")
         if "session_type" not in have:      # migration: nullable, no default - existing rows are NOT classified by assumption
             self.con.execute("ALTER TABLE trades ADD COLUMN session_type TEXT")
+        if "pg_synced" not in have:         # 1 = PostgreSQL committed this trade (floorsheet_trades)
+            self.con.execute("ALTER TABLE trades ADD COLUMN pg_synced INTEGER NOT NULL DEFAULT 0")
+        self.con.execute("CREATE INDEX IF NOT EXISTS ix_trades_pg_pending ON trades (trade_date, ord) "
+                         "WHERE pg_synced = 0")
         self.con.execute("CREATE INDEX IF NOT EXISTS ix_trades_session ON trades (trade_date, session_type)")
         self.con.commit()
 
@@ -1077,12 +1090,14 @@ class LocalStore:
         self.con.execute("INSERT OR REPLACE INTO meta VALUES ('last_ok_at', ?)", (when.isoformat(),))
         self.con.commit()
 
-    def purge(self, today: date) -> None:
-        """Drop old cache rows atomically; rebuild cache if corruption is detected."""
+    def purge(self, today: date, keep_unbacked: bool = False) -> None:
+        """Drop old cache rows atomically; rebuild cache if corruption is detected.
+        keep_unbacked: a PostgreSQL backup is configured, so old trades it has not committed yet are kept."""
         cutoff = (today - timedelta(days=RETENTION_DAYS)).isoformat()
+        delete_trades = "DELETE FROM trades WHERE trade_date < ?" + (" AND pg_synced = 1" if keep_unbacked else "")
         try:
             with self.con:
-                self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
+                self.con.execute(delete_trades, (cutoff,))
                 self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%'")     # legacy keys, no longer written
                 self.con.execute("DELETE FROM scan_log WHERE substr(started_at, 1, 10) < ?", (cutoff,))
         except sqlite3.DatabaseError as exc:
@@ -1102,7 +1117,7 @@ class LocalStore:
             self._create_schema()
             self._salvage_pending()
             with self.con:
-                self.con.execute("DELETE FROM trades WHERE trade_date < ?", (cutoff,))
+                self.con.execute(delete_trades, (cutoff,))
                 self.con.execute("DELETE FROM meta WHERE key LIKE 'presession:%'")     # legacy keys, no longer written
                 self.con.execute("DELETE FROM scan_log WHERE substr(started_at, 1, 10) < ?", (cutoff,))
 
@@ -2828,6 +2843,7 @@ class PgSink:
         self._session = SessionLocal
         self._dispose = close_database_connection
         self._daily_ok: bool | None = None         # symbol_daily_prices usable? (None = not checked yet)
+        self.backup = floorsheet_backup.PgBackup(SessionLocal, self._bulk_upsert)    # raw trades + recovery markers
 
     def _bulk_upsert(self, table: str, columns: tuple[str, ...], tail: str, rows: list[dict],
                      literals: tuple[tuple[str, str], ...] = ()) -> None:
@@ -2975,6 +2991,11 @@ class Engine:
         self._prev_daily: dict[date, dict[str, PrevClose]] = {}     # previous-close reference per symbol, per day
         self._day_confirmed: dict[date, bool] = {}                  # last completeness verdict per trading day
         self._rejected: dict[date, set[str]] = {}                   # contracts read but invalid: never stored, never "new"
+        self._recovered = False                                     # SQLite reconciled with the PostgreSQL backup
+        self._backup_pending = False                                # the last backup attempt left trades behind
+        self._meta_sent: dict[str, str] = {}                        # recovery markers already mirrored
+        self._full_walk_day: date | None = None                     # restored from backup: re-read the whole day once
+        self._full_walk_tries = 0
 
     # ---- lazily opened resources ---------------------------------------
     @property
@@ -3012,6 +3033,10 @@ class Engine:
         Order: SQLite first (WAL checkpoint + verified snapshot, because Chrome's quit() can hang), then PostgreSQL,
         then the browser. Opened-by-factory objects are dropped so the next cycle recreates them."""
         released = []
+        if self._store is not None and self._sink not in (None, _UNSET):
+            self.backup_trades(BACKUP_SHUTDOWN_BUDGET_SECONDS)       # before the store is closed and snapshotted
+        self._recovered = False                                      # the next session reconciles again
+        self._meta_sent.clear()
         if self._store is not None:
             try:
                 self._store.close()                 # checkpoint (TRUNCATE) + snapshot + close; idempotent
@@ -3045,6 +3070,80 @@ class Engine:
         if released:
             ev("RESOURCES_RELEASED", stage="cleanup", msg=f"released {', '.join(released)}"
                + (f" ({reason})" if reason else "") + "; caches cleared; durable data kept")
+
+    # ---- durable trade backup / restart recovery ------------------------
+    @property
+    def backup(self):
+        """The PostgreSQL trade backup, or None (--no-db / a sink without one). Never raises."""
+        try:
+            return getattr(self.sink, "backup", None)
+        except Exception:
+            log.exception("PostgreSQL sink could not be created; trades stay in SQLite")
+            self._backup_pending = True
+            return None
+
+    def _purge(self, today: date) -> None:
+        keep = self._sink_factory is not None or getattr(self._sink, "backup", None) is not None
+        self.store.purge(today, keep_unbacked=keep)
+
+    def recover_from_backup(self, today: date) -> bool:
+        """Restore trades and markers SQLite lost (restart, missing / corrupt file). Retried until it succeeds; scraping
+        is never blocked by it."""
+        backup = self.backup
+        if backup is None or self._recovered:
+            return self._recovered
+        try:
+            backup.ensure()
+            result = floorsheet_backup.restore(self.store, backup, today - timedelta(days=RETENTION_DAYS))
+        except Exception as exc:
+            log.error("RECOVERY INCOMPLETE: the PostgreSQL backup could not be read (%s: %.300s). Scraping continues with "
+                      "the local data only; earlier days may be missing. Recovery is retried every cycle",
+                      type(exc).__name__, exc)
+            return False
+        self._recovered = True
+        for cache in (self._seen, self._day_confirmed):
+            cache.clear()
+        ev("BACKUP_RESTORE_COMPLETED", stage="recovery",
+           msg=f"restored {sum(result.restored.values())} trade(s) from PostgreSQL {result.restored or ''}")
+        if today.isoformat() in result.restored:
+            self._full_walk_day = today     # trades made while down / never backed up: re-read the whole floorsheet
+            self._full_walk_tries = 0
+        for day in result.incomplete:
+            if day == today.isoformat():
+                log.warning("completeness of %s is not yet established: a full floorsheet walk will reconcile it", day)
+            else:
+                log.warning("COMPLETENESS UNKNOWN %s: restored from the backup, but that session never finished and its "
+                            "floorsheet cannot be assumed available. Trades scraped after the last backup, or never "
+                            "scraped, may be missing; closing prices not already final stay provisional", day)
+        return True
+
+    def backup_trades(self, budget_seconds: float | None = None) -> bool:
+        """Push pending trades (then the recovery markers) to PostgreSQL. False = something is still only in SQLite."""
+        backup = self.backup
+        if backup is None:
+            return not self._backup_pending
+        try:
+            if not floorsheet_backup.pending_count(self.store) and self._meta_unchanged():
+                self._backup_pending = False
+                return True
+            backup.ensure()
+            left = floorsheet_backup.push_trades(self.store, backup, budget_seconds)
+            # Markers only after their trades, and only after recovery (a fresh cache must not overwrite better ones).
+            if not left and self._recovered:
+                floorsheet_backup.push_meta(self.store, backup, self._meta_sent)
+            self._backup_pending = bool(left)
+        except Exception as exc:
+            self._backup_pending = True
+            log.error("PostgreSQL trade backup FAILED (%s: %.300s); the trades stay in SQLite (pg_synced = 0) and are "
+                      "retried", type(exc).__name__, exc)
+        return not self._backup_pending
+
+    def _meta_unchanged(self) -> bool:
+        if not self._recovered:
+            return True
+        rows = self.store.con.execute("SELECT key, value FROM meta").fetchall()
+        prefixes = floorsheet_backup._META_PREFIXES
+        return all(self._meta_sent.get(k) == v for k, v in rows if k == "last_ok_at" or k.startswith(prefixes))
 
     # ---- scraping -------------------------------------------------------
     def seen_for(self, d: date) -> set[str]:
@@ -3120,8 +3219,23 @@ class Engine:
 
     def fetch(self, expected_date: date | None) -> ScrapeResult:
         """One scrape attempt (overridable in tests)."""
-        return collect_new_rows(self.get_pager(), self.known_for, expected_date, self._previous_day_check,
-                                resume_planner=self._resume_plan if RESUME_SKIP_ENABLED else None)
+        full = expected_date is not None and self._full_walk_day == expected_date
+        if full:
+            self._full_walk_tries += 1
+            if self._full_walk_tries > FULL_WALK_MAX_ATTEMPTS:     # never let reconciliation block new trades
+                log.warning("full reconciliation walk of %s failed %d times: back to incremental scraping; the "
+                            "completeness check after the close reconciles the day", expected_date,
+                            FULL_WALK_MAX_ATTEMPTS)
+                self._full_walk_day, full = None, False
+        planner = self._resume_plan if RESUME_SKIP_ENABLED and not full else None
+        res = collect_new_rows(self.get_pager(), (lambda _d: set()) if full else self.known_for, expected_date,
+                               self._previous_day_check, resume_planner=planner)
+        if full:
+            if res.report is not None and res.report.final_page_reached:
+                self._full_walk_day = None
+            known = self.known_for(expected_date)
+            res.rows = [r for r in res.rows if r.get("contract_no") not in known]     # downstream sees new rows only
+        return res
 
     def fetch_with_retry(self, expected_date: date | None) -> ScrapeResult | None:
         for attempt, wait in enumerate(CYCLE_BACKOFF_SECONDS, start=1):
@@ -3146,6 +3260,7 @@ class Engine:
         Returns the number of NEW trades stored, or None when the scrape failed."""
         started = npt_now()
         expected = None if self.force else started.date()
+        self.recover_from_backup(started.date())        # no-op once done
         t_scrape = time.monotonic()
         res = self.fetch_with_retry(expected)
         scrape_s = time.monotonic() - t_scrape
@@ -3222,6 +3337,7 @@ class Engine:
         )
 
         t_db = time.monotonic()
+        self.backup_trades()                            # raw trades first, then the summaries derived from them
         self.safe(self.sync_daily, "market_snapshot sync")
         log.info("cycle %s timing | scrape=%.1fs db=%.1fs",
                  res.loaded_at.strftime("%H:%M:%S"), scrape_s, time.monotonic() - t_db)
@@ -3377,14 +3493,26 @@ class Engine:
             self._prev_daily[d] = out
         return self._prev_daily[d]
 
-    def _push_day(self, d: date, symbols: list[str], final: bool) -> None:
+    def _push_day(self, d: date, symbols: list[str], final: bool) -> int:
+        """Publish the day rows of `symbols`. Returns how many symbols were held back as locally incomplete."""
         aggregates = self.store.daily_aggregates(d, symbols)
+        short: list[str] = []
+        backup = self.backup
+        if backup is not None and self.sink.ensure_daily_prices():
+            recorded = backup.recorded_trade_counts(d)
+            short = [s for s, a in aggregates.items() if a["transactions"] < recorded.get(s, 0)]
+            if short:
+                log.warning("%d symbol(s) of %s have FEWER trades locally than already published (partial cache after "
+                            "a restart): their published rows are left unchanged (%s)", len(short), d,
+                            ", ".join(sorted(short)[:10]))
+                aggregates = {s: a for s, a in aggregates.items() if s not in short}
         price_rows, snapshots = build_day_rows(d, aggregates, self._previous_for(d), final)
         if self.sink.ensure_daily_prices():
             self.sink.upsert_daily_prices(price_rows)   # idempotent + monotonic (see _DAILY_PRICE_TAIL)
         self.sink.upsert_snapshots(snapshots)           # idempotent; retried next cycle on failure
         self.store.mark_synced(d, symbols)
         log.info("market_snapshot: %d symbol(s) updated for %s%s", len(snapshots), d, " (final closes)" if final else "")
+        return len(short)
 
     def sync_daily(self) -> None:
         """Push the day totals of every symbol that traded since the last sync. Totals are computed
@@ -3412,7 +3540,8 @@ class Engine:
         if not confirmed:
             log.error("daily closing prices for %s stay PROVISIONAL: completeness of the day's trades is unresolved", d)
             return
-        self._push_day(d, self.store.all_symbols(d), final=True)
+        if self._push_day(d, self.store.all_symbols(d), final=True):
+            return                      # some symbols are incomplete locally: the day is not marked final
         self.store.set_meta(f"final:{d.isoformat()}", "1")
         log.info("daily closing prices FINAL for %s", d)
 
@@ -3526,20 +3655,21 @@ class Engine:
         if verify and not self.force:
             self.safe(self.verify_day, "completeness check")
         ev("DATABASE_SYNC_STARTED", msg="daily snapshot / prices")
+        backed_up = self.backup_trades()            # includes trades the completeness check just added
         self.safe(self.sync_daily, "market_snapshot sync")
         self.safe(self.finalize_pending_days, "daily price finalization")
         try:
             pending_daily = self.sink is not None and not self.force and bool(self.store.unsynced_dates())
         except Exception:
             pending_daily = True
-        ok = not pending_daily
+        ok = not pending_daily and backed_up
         ev("DATABASE_SYNC_COMPLETED" if ok else "DATABASE_SYNC_INCOMPLETE",
            level=logging.INFO if ok else logging.ERROR,
-           msg="all daily rows are in PostgreSQL" if ok else
+           msg="all trades and daily rows are in PostgreSQL" if ok else
            "pending synchronization is kept in SQLite and is retried by the next run")
         self.browser.close()
         self.pager = None
-        self.store.purge(npt_now().date())
+        self._purge(npt_now().date())
         self.safe(lambda: self.store.checkpoint("end of session"), "WAL checkpoint")
         return ok
 
@@ -3550,6 +3680,16 @@ class Engine:
             return
         self._done_dates.add(today)
         self.safe(lambda: self.store.set_meta(f"cycle_done:{today.isoformat()}", value), "cycle-done marker")
+        self.backup_trades()                        # mirror the marker
+
+    def _retry_backup_until(self, wake: datetime) -> None:
+        """A backup still pending after the session must not wait for tomorrow: the instance may be replaced."""
+        while self._backup_pending and npt_now() < wake:
+            interruptible_sleep(min(BACKUP_RETRY_SECONDS, max(1.0, (wake - npt_now()).total_seconds())))
+            self.safe(lambda: self.recover_from_backup(npt_now().date()), "backup recovery")
+            if self.backup_trades():
+                self.safe(self.sync_daily, "market_snapshot sync")
+            self.release_resources("backup retry")
 
     @staticmethod
     def _sleep_until(deadline: datetime) -> None:
@@ -3744,7 +3884,8 @@ class Engine:
             self._sleep_until(resources_at)
             set_log_context(stage="startup")
 
-        self.store.purge(today)
+        self._purge(today)
+        self.recover_from_backup(today)                 # before the cycle_done check and before any scraping
         if track and self.store.get_meta(f"cycle_done:{today.isoformat()}"):
             self._done_dates.add(today)
             ev("CYCLE_ALREADY_DONE", msg=f"cycle_done marker found for {today}; nothing to repeat")
@@ -3790,6 +3931,7 @@ class Engine:
                 self.run_cycle()
             except Exception:
                 log.exception("unexpected error in cycle; continuing")
+            self.backup_trades()                        # retry anything a failed cycle left pending
             self.safe(self.store.maybe_snapshot, "local cache snapshot")
             if self.no_trading_today():
                 self._set_day_status(DayStatus.NO_TRADING, f"no trades dated {today} after {NO_TRADE_DECISION.strftime('%H:%M')}")
@@ -3866,7 +4008,9 @@ class Engine:
                 set_log_context(stage="sleeping", session="-", date=nxt.date())
                 ev("SLEEPING_UNTIL_NEXT_DAY", msg=f"next cycle {nxt:%a %Y-%m-%d} (first slot {PREOPEN_FETCH:%H:%M}); "
                                                   "resources are opened 90s before it")
-                self._sleep_until(nxt - timedelta(seconds=RESOURCE_LEAD_SECONDS))
+                wake = nxt - timedelta(seconds=RESOURCE_LEAD_SECONDS)
+                self._retry_backup_until(wake)
+                self._sleep_until(wake)
         finally:
             ev("ENGINE_SHUTDOWN", stage="shutdown", msg="engine loop ended")
 
@@ -4002,6 +4146,7 @@ def main() -> int:
         RESUME_SKIP_ENABLED = False
 
     setup_logging(args.log_level)
+    os.environ.setdefault("PGCONNECT_TIMEOUT", "10")      # an unreachable PostgreSQL must not stall the scraper
     if args.timeframes is not None:
         log.warning("--timeframes is ignored: candle generation was removed from this scraper")
     if args.verify_snapshot:
@@ -4028,6 +4173,12 @@ def main() -> int:
                     sink_factory=None if args.no_db else PgSink)
     rc = 0
     try:
+        # A local database that survived a process restart may hold trades not yet backed up: send them now rather
+        # than at 10:50 tomorrow. (A fresh container has no file, so nothing is opened.)
+        if not args.no_db and Path(args.local_db).exists():
+            engine.safe(lambda: engine.recover_from_backup(npt_now().date()), "startup recovery")
+            engine.backup_trades()
+            engine.release_resources("startup backup")
         engine.run(once=args.once, single_day=github, max_wait_minutes=args.max_wait_minutes)
     except KeyboardInterrupt:
         ev("ENGINE_SHUTDOWN", stage="shutdown", level=logging.WARNING,

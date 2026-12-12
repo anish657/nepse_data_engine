@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+.venv
+venv
+nepse_data_engine
+artifacts
+_debug
+__pycache__
+*.pyc
+*.db
+*.sqlite
+*.sqlite3
+tests

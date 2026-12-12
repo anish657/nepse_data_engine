@@ -3,7 +3,7 @@ name: NEPSE Floorsheet and Homepage Engine
 on:
   schedule:
     # 04:15 UTC = 10:00 NPT
-    - cron: "45 4 * * *"
+    - cron: "15 4 * * *"
 
   workflow_dispatch:
     # Optional, for testing. Empty = the normal arguments used by the scheduled run.

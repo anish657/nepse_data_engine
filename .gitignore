@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+nepse_data_engine/
+artifacts/
+_debug/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.pytest_cache/

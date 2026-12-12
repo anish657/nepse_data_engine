@@ -1,0 +1,27 @@
+services:
+  # One Render Free web service hosts the API, NEPSE workers, and IPO scheduler.
+  - type: web
+    name: nepse-data-engine
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: TZ
+        value: Asia/Kathmandu
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: FLOORSHEET_ARGS
+        value: --mode persistent
+      - key: MONITOR_ARGS
+        value: --browser chrome
+      - key: PGCONNECT_TIMEOUT
+        value: "10"
+      - key: DATABASE_URL
+        sync: false
+      - key: FREELLM_API_KEY
+        sync: false
+      - key: FREELLM_BASE_URL
+        value: https://freellmapi-tsk8.onrender.com/v1
+      - key: FREELLM_MODEL
+        value: auto

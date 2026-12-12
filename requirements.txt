@@ -39,3 +39,13 @@ webdriver-manager
 
 # ---- Tests ----
 pytest
+
+# Render HTTP health service
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.27,<1.0
+
+# Required by floorsheet bulk upserts (psycopg2.extras.execute_values)
+psycopg2-binary>=2.9
+
+# IPO news date verification (Nepali Bikram Sambat -> AD)
+nepali-datetime

@@ -734,37 +734,43 @@ class IpoAlertCollector:
                     log.exception("Could not record AI error for id=%s", alert_id)
 
 
-def main() -> None:
+def run_collection(
+    *, delay: float = 1.5, ai_limit: int = 20, skip_ai: bool = False,
+    dry_run: bool = False, run_date: date | None = None,
+) -> int:
+    """Run one collection pass; shared by CLI and the Render web scheduler."""
+    today = run_date or datetime.now(NPT).date()
+    if nepali_datetime is None:
+        log.warning("nepali-datetime is not installed; BS issue dates can't be verified. pip install nepali-datetime")
+    if not dry_run and not check_database_connection():
+        raise RuntimeError("Cannot connect to the database. Check DATABASE_URL.")
+    try:
+        collector = IpoAlertCollector(today=today, delay=delay, dry_run=dry_run)
+        if not dry_run:
+            collector.purge_expired()
+        new_count = collector.collect()
+        log.info("New alerts this run: %s", new_count)
+        if not dry_run and not skip_ai:
+            collector.enrich_pending(limit=ai_limit)
+        return new_count
+    finally:
+        if not dry_run:
+            close_database_connection()
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="IPO alert collector (general-public openings, today only)")
     parser.add_argument("--delay", type=float, default=1.5)
     parser.add_argument("--ai-limit", type=int, default=20)
     parser.add_argument("--skip-ai", action="store_true", help="Do not call the LLM")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Print matches; no database writes, no AI")
-    parser.add_argument("--date", default=None,
-                        help="Pretend today is YYYY-MM-DD (for testing with a past day)")
-    args = parser.parse_args()
-
-    today = date.fromisoformat(args.date) if args.date else datetime.now(NPT).date()
-    if nepali_datetime is None:
-        log.warning("nepali-datetime is not installed; BS issue dates can't be verified. "
-                    "pip install nepali-datetime")
-
-    if not args.dry_run and not check_database_connection():
-        raise SystemExit("Cannot connect to the database. Check DATABASE_URL in .env.")
-
-    try:
-        collector = IpoAlertCollector(today=today, delay=args.delay, dry_run=args.dry_run)
-        if not args.dry_run:
-            collector.purge_expired()
-        new_count = collector.collect()
-        log.info("New alerts this run: %s", new_count)
-        if not args.dry_run and not args.skip_ai:
-            collector.enrich_pending(limit=args.ai_limit)
-    finally:
-        if not args.dry_run:
-            close_database_connection()
-
+    parser.add_argument("--dry-run", action="store_true", help="Print matches; no database writes, no AI")
+    parser.add_argument("--date", default=None, help="Pretend today is YYYY-MM-DD (for testing with a past day)")
+    args = parser.parse_args(argv)
+    run_collection(
+        delay=args.delay, ai_limit=args.ai_limit, skip_ai=args.skip_ai,
+        dry_run=args.dry_run,
+        run_date=date.fromisoformat(args.date) if args.date else None,
+    )
 
 if __name__ == "__main__":
     main()
