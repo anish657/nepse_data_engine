@@ -97,7 +97,7 @@ jobs:
           MONITOR_MAX_WAIT_MINUTES: "60"
           # BILLING CAP: stop both workers gracefully after this many minutes (0 = no cap, run to 15:05).
           # Change it without editing code: repo Settings > Secrets and variables > Actions > Variables > MARKET_MAX_MINUTES.
-          SUPERVISOR_MAX_RUNTIME_MINUTES: ${{ vars.MARKET_MAX_MINUTES || '120' }}
+          SUPERVISOR_MAX_RUNTIME_MINUTES: ${{ vars.MARKET_MAX_MINUTES || '0' }}
           # The GitHub runner has 16 GB: no need for the (untested on real Chromium) memory-lean switches.
           NEPSE_CHROME_LEAN: "0"
         run: python scripts/main.py
