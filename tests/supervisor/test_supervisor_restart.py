@@ -14,6 +14,19 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import main as sup  # noqa: E402  (scripts/main.py)
 
 
+def test_runtime_cap_stops_workers_gracefully_with_exit_0(tmp_path):
+    d = tmp_path / "scripts"; d.mkdir()
+    (d / "main.py").write_text((ROOT / "scripts" / "main.py").read_text())
+    for name in ("floorsheet_scrapper.py", "nepse_homepage_monitor.py"):
+        (d / name).write_text("import signal, sys, time\nSESSION_START = None\n"
+                              "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True: time.sleep(0.2)\n")
+    env = {**os.environ, "SUPERVISOR_MAX_RUNTIME_MINUTES": "0.05", "MONITOR_START_NPT": "now",
+           "FLOORSHEET_ARGS": "--y", "MONITOR_ARGS": "--x", "SHUTDOWN_GRACE_SECONDS": "5"}
+    p = subprocess.run([sys.executable, str(d / "main.py")], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "runtime cap" in p.stdout + p.stderr
+
+
 def test_backoff_doubles_resets_and_relaunches():
     w = sup.Worker("x", Path("x.py"), [])
     w.started, w.rc, w.launched_at = True, 1, time.monotonic()       # just crashed after ~0s

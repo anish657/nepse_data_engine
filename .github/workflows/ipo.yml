@@ -1,0 +1,36 @@
+name: IPO Alert Collector
+
+on:
+  schedule:
+    # Hourly, 07:00-15:00 NPT (01:15-09:15 UTC), Sunday-Friday = 9 short runs a day (~1 billed minute each).
+    - cron: "15 1-9 * * 0-5"
+  workflow_dispatch:
+
+concurrency:            # two IPO runs never overlap
+  group: ipo-collector
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ipo.txt
+      - run: pip install -r requirements-ipo.txt
+      - name: Write .env from secret
+        run: printf '%s\n' "$ENV_FILE" > .env
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+      - name: Collect IPO alerts
+        env:
+          TZ: Asia/Kathmandu
+        run: python scripts/sharesansar_ipo_news_collector.py --ai-limit 20

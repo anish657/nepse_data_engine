@@ -1564,9 +1564,9 @@ def extract_current_page(driver):
         data.append({
             "sn": clean_number_text(cells[0]),
             "contract_no": cells[1],
-            "symbol": cells[2],
-            "buyer": cells[3],
-            "seller": cells[4],
+            "symbol": sys.intern(cells[2]),      # repeated thousands of times per walk: share one string object
+            "buyer": sys.intern(cells[3]),
+            "seller": sys.intern(cells[4]),
             "quantity": clean_number_text(cells[5]),
             "rate": clean_number_text(cells[6]),
             "amount": clean_number_text(cells[7]),

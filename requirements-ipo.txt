@@ -1,0 +1,9 @@
+# IPO collector only (no browser, no selenium): keeps the hourly job's install fast.
+SQLAlchemy>=2.0,<3
+psycopg2-binary>=2.9
+pydantic-settings>=2.0
+python-dotenv>=1.0
+tzdata
+requests
+beautifulsoup4
+nepali-datetime

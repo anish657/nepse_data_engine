@@ -106,6 +106,13 @@ def test_opening_phrase_beats_first_date_when_no_today_anchor():
     assert ok and info["opening"] == bs_text(TODAY)
 
 
+def test_strict_date_mode(monkeypatch):
+    assert _verify("The issue opens from today.")[0] is True          # default: lenient
+    monkeypatch.setattr(ipo, "STRICT_DATE", True)
+    assert _verify("The issue opens from today.")[0] is False
+    assert _verify(f"opens from today ({bs_text(TODAY)})")[0] is True
+
+
 def test_public_interface_matches_scheduler_call():
     import inspect
     params = inspect.signature(ipo.run_collection).parameters

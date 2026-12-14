@@ -1,23 +1,10 @@
-# PRODUCTION runtime only (Render web service + GitHub Actions scrapers).
-# Every package below is imported by render_app.py, scripts/*.py or common/*.py.
-# Notebook / analytics / test packages live in requirements-analytics.txt and requirements-dev.txt.
-
-# ---- Database / config (common/config.py, common/db.py, floorsheet bulk upserts) ----
+# Runtime packages for the GitHub Actions jobs (floorsheet + homepage monitor + IPO collector).
 SQLAlchemy>=2.0,<3
-psycopg2-binary>=2.9        # driver used by common/db.py and execute_values bulk upserts
-pydantic-settings>=2.0      # also provides python-dotenv for the .env file
+psycopg2-binary>=2.9
+pydantic-settings>=2.0
 python-dotenv>=1.0
-tzdata                      # Asia/Kathmandu zone data (slim images ship none)
-
-# ---- Browser scrapers (floorsheet_scrapper.py, nepse_homepage_monitor.py) ----
-selenium>=4.6,<5            # 4.6+ finds the system chromedriver itself (no webdriver-manager)
-
-# ---- IPO news collector (requests + BeautifulSoup + BS->AD dates; no browser) ----
+tzdata
+selenium>=4.6,<5
 requests
-beautifulsoup4              # parsed with the built-in html.parser (no lxml needed)
-nepali-datetime             # Bikram Sambat -> AD verification of IPO opening dates
-
-# ---- Render web service ----
-APScheduler>=3.10,<4.0
-fastapi>=0.110,<1.0
-uvicorn>=0.27,<1.0          # plain uvicorn: asyncio + h11 is plenty for /healthz and /status
+beautifulsoup4
+nepali-datetime

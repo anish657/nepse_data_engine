@@ -31,6 +31,8 @@ Environment (all optional):
   MONITOR_MAX_WAIT_MINUTES  like the scraper's --max-wait-minutes: if the monitor's start is more than
                           this many minutes away, do not start it at all (default: off, negative = off)
   SHUTDOWN_GRACE_SECONDS  grace after a stop signal before SIGKILL (default 25)
+  SUPERVISOR_MAX_RUNTIME_MINUTES  stop both workers gracefully (exit 0) this many minutes after the supervisor
+                          started - a hard cap on billed GitHub Actions minutes. 0 / unset = no cap.
   SUPERVISOR_RESTART_WORKERS  1 = persistent hosting (Render): a worker that exits for ANY reason while no stop was
                           requested is restarted on its own after a backoff, without touching the other worker.
                           Default 0 = one-shot CI behaviour (a failed worker is reported, never restarted).
@@ -270,6 +272,8 @@ def main() -> int:
             return 2
 
     grace = float(os.environ.get("SHUTDOWN_GRACE_SECONDS", "25"))
+    max_runtime = float(os.environ.get("SUPERVISOR_MAX_RUNTIME_MINUTES", "0") or 0) * 60
+    began, capped = time.monotonic(), False
     restart_on = os.environ.get("SUPERVISOR_RESTART_WORKERS", "0").strip().lower() in ("1", "true", "yes", "on")
     r_min = float(os.environ.get("SUPERVISOR_RESTART_MIN_SECONDS", "10"))
     r_max = float(os.environ.get("SUPERVISOR_RESTART_MAX_SECONDS", "300"))
@@ -299,6 +303,12 @@ def main() -> int:
 
     try:
         while not _stop_requested.is_set():
+            if max_runtime and time.monotonic() - began >= max_runtime:
+                capped = True
+                log.warning("runtime cap of %.0f minutes reached: stopping workers gracefully", max_runtime / 60)
+                gha("warning", f"NEPSE supervisor: runtime cap of {max_runtime / 60:.0f} minutes reached")
+                _stop_requested.set()
+                break
             for w in workers:
                 if not w.started and (w.start_at is None or now_npt() >= w.start_at):
                     _launch(w)
@@ -345,6 +355,8 @@ def main() -> int:
     unstarted = [w for w in workers if not w.started]
     for w in workers:
         log.info("summary: %-10s %s", w.name, "not started" if not w.started else f"exit code {w.rc}")
+    if capped:
+        return 0
     if _stop_requested.is_set():
         return 130 if failed or unstarted else 0
     if failed:

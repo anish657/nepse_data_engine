@@ -2,8 +2,10 @@ name: NEPSE Floorsheet and Homepage Engine
 
 on:
   schedule:
-    # 04:15 UTC = 10:00 NPT
-    - cron: "15 4 * * *"
+    # 05:00 UTC = 10:45 NPT, Sunday-Friday (the floorsheet decides from its own data whether it was a trading day).
+    # Starting at 10:00 (the old time) burned ~45 billed minutes a day just waiting for the 10:52 pre-open.
+    # GitHub may start scheduled runs several minutes late; the engine catches up from the floorsheet.
+    - cron: "0 5 * * 0-5"
 
   workflow_dispatch:
     # Optional, for testing. Empty = the normal arguments used by the scheduled run.
@@ -37,7 +39,7 @@ jobs:
   run-engine:
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 345
+    timeout-minutes: 285
 
     steps:
       - uses: actions/checkout@v4
@@ -93,6 +95,11 @@ jobs:
           # Mirrors the scraper's --max-wait-minutes 60: a manual run started far before 10:52 NPT
           # must not keep the runner waiting for the monitor either.
           MONITOR_MAX_WAIT_MINUTES: "60"
+          # BILLING CAP: stop both workers gracefully after this many minutes (0 = no cap, run to 15:05).
+          # Change it without editing code: repo Settings > Secrets and variables > Actions > Variables > MARKET_MAX_MINUTES.
+          SUPERVISOR_MAX_RUNTIME_MINUTES: ${{ vars.MARKET_MAX_MINUTES || '120' }}
+          # The GitHub runner has 16 GB: no need for the (untested on real Chromium) memory-lean switches.
+          NEPSE_CHROME_LEAN: "0"
         run: python scripts/main.py
 
       # Verify snapshot
