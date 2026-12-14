@@ -18,11 +18,12 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str
 
-    # Connection pool
-    DB_POOL_SIZE: int = 5
-    DB_MAX_OVERFLOW: int = 10
-    DB_POOL_TIMEOUT: int = 30
-    DB_POOL_RECYCLE: int = 1800
+    # Connection pool. Each process (web app, floorsheet worker, homepage monitor) owns ONE engine and
+    # uses it sequentially, so one pooled connection is enough. Override with the DB_POOL_* env vars.
+    DB_POOL_SIZE: int = 1
+    DB_MAX_OVERFLOW: int = 0
+    DB_POOL_TIMEOUT: int = 15
+    DB_POOL_RECYCLE: int = 900
     DB_ECHO: bool = False
 
     # LLM (OpenAI-compatible chat completions API)

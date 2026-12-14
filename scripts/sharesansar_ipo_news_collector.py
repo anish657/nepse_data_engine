@@ -8,9 +8,20 @@ Keeps ONLY articles that are all of:
   3. the issue (opening) date written inside the article equals today's date
      (Nepali BS dates such as "18th Mangsir, 2083" are converted to AD and compared)
 
+Stores ONLY what the Telegram alert shows: headline, article link, company
+name + symbol, issue type, opening/closing date, price per unit, total units,
+purpose. No article text, thumbnail, face value, extended date or date-check
+data is collected.
+
 Each qualifying article is stored once (unique URL) and deleted after 3 days.
 Safe to run 8 times a day (every 3 hours): already-stored articles are skipped
 before any download or AI call.
+
+Hybrid extraction: company name, units, opening/closing dates come from the
+headline/regex; the AI fills symbol, price and purpose. The alert is stored
+even if the AI fails (ai_status='pending'); pending rows are retried on later
+runs by re-fetching the article (no article text is ever stored). At most
+`ai_limit` AI calls are made per run. Overlapping runs are blocked by a lock.
 
 .env (project root), same as before:
     DATABASE_URL=...
@@ -32,9 +43,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -138,10 +153,8 @@ no commentary) with exactly these keys:
   "issue_type": null,
   "total_issue_units": null,
   "price_per_unit": null,
-  "face_value": null,
   "opening_date": null,
   "closing_date": null,
-  "extended_closing_date": null,
   "issue_purpose": null
 }
 
@@ -150,13 +163,15 @@ Rules:
 - total_issue_units = the number of units being offered to the GENERAL PUBLIC in
   this opening (the figure the headline/lead announces). Digits only.
 - price_per_unit = the issue/offer price per unit, only if explicitly stated as
-  the issue or offer price. face_value = the face/par value per unit. Do not
-  confuse the two; if only face value is given, price_per_unit is null.
-- opening_date, closing_date, extended_closing_date: copy the date text exactly
-  as written in the article (e.g. "18th Mangsir, 2083"). Do not convert.
+  the issue or offer price. Do NOT use the face/par value; if only face value is
+  given, price_per_unit is null.
+- opening_date, closing_date: copy the date text exactly as written in the
+  article (e.g. "18th Mangsir, 2083"). Do not convert.
+- issue_purpose: one short sentence (max ~200 characters) on what the money
+  will be used for.
 - issue_type: e.g. "IPO".
-- Do NOT extract issue manager, eligible applicants, application platform,
-  total issue amount, or minimum/maximum application units.
+- Do NOT extract anything else (issue manager, eligible applicants, platform,
+  total issue amount, application limits, face value, extended dates).
 """
 
 # --------------------------------------------------------------------------
@@ -336,8 +351,8 @@ def safe_decimal(value):
     if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        cleaned = re.sub(r"[^0-9.]", "", str(value).replace(",", ""))
-        return Decimal(cleaned) if cleaned else None
+        m = re.search(r"\d+(?:\.\d+)?", str(value).replace(",", ""))
+        return Decimal(m.group(0)) if m else None
     except InvalidOperation:
         return None
 
@@ -367,12 +382,69 @@ def parse_json_response(content: str) -> dict:
 
 
 # --------------------------------------------------------------------------
+# Run lock (prevents overlapping scheduled runs)
+# --------------------------------------------------------------------------
+
+LOCK_PATH = Path(tempfile.gettempdir()) / "ipo_alert_collector.lock"
+LOCK_STALE_SECONDS = 30 * 60
+_thread_lock = threading.Lock()
+
+
+@contextmanager
+def single_run_lock():
+    """Yields True if this run owns the lock, False if another run is active."""
+    acquired = _thread_lock.acquire(blocking=False)
+    fd = None
+    try:
+        if acquired:
+            for _ in range(2):
+                try:
+                    fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, str(os.getpid()).encode())
+                    break
+                except FileExistsError:
+                    try:
+                        if time.time() - LOCK_PATH.stat().st_mtime > LOCK_STALE_SECONDS:
+                            LOCK_PATH.unlink()  # stale lock from a crashed run
+                            continue
+                    except OSError:
+                        pass
+                    break
+        yield fd is not None
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                LOCK_PATH.unlink()
+            except OSError:
+                pass
+        if acquired:
+            _thread_lock.release()
+
+
+# --------------------------------------------------------------------------
 # Collector
 # --------------------------------------------------------------------------
 
 
+def merge_ai(row: dict, ai: dict) -> None:
+    """Fill gaps in `row` from AI output; headline/regex values win.
+    ai_status becomes 'processed' only if the AI supplied symbol, price or purpose."""
+    row["company_name"] = row.get("company_name") or as_text(ai.get("company_name"))
+    row["total_issue_units"] = row.get("total_issue_units") or safe_integer(ai.get("total_issue_units"))
+    row["opening_original"] = row.get("opening_original") or as_text(ai.get("opening_date"))
+    row["closing_original"] = row.get("closing_original") or as_text(ai.get("closing_date"))
+    row["issue_type"] = as_text(ai.get("issue_type")) or row.get("issue_type")
+    row["company_symbol"] = as_text(ai.get("company_symbol"))
+    row["price_per_unit"] = safe_decimal(ai.get("price_per_unit"))
+    row["issue_purpose"] = as_text(ai.get("issue_purpose"))
+    complete = any(row[k] is not None for k in ("company_symbol", "price_per_unit", "issue_purpose"))
+    row["ai_status"] = "processed" if complete else "pending"
+
+
 class IpoAlertCollector:
-    def __init__(self, today: date, delay: float = 1.5, dry_run: bool = False):
+    def __init__(self, today: date, delay: float = 1.5, dry_run: bool = False,
+                 skip_ai: bool = False, ai_limit: int = 20):
         self.today = today
         self.delay = max(0.75, delay)
         self.dry_run = dry_run
@@ -384,6 +456,10 @@ class IpoAlertCollector:
             "Referer": CATEGORY_URL,
         })
         self.model = LLM_MODEL
+        self.use_ai = bool(LLM_API_KEY) and not skip_ai
+        self.ai_left = max(0, ai_limit)
+        if not self.use_ai:
+            log.warning("AI extraction is OFF; only headline/regex fields will be stored.")
         if not dry_run:
             self.ensure_schema()
 
@@ -412,15 +488,19 @@ class IpoAlertCollector:
         with engine.begin() as conn:
             result = conn.execute(text("""
                 INSERT INTO ipo_alerts
-                    (article_url, headline, published_date, issue_date_ad, date_check,
-                     thumbnail_url, company_name, total_issue_units,
-                     opening_date_original, closing_date_original, extended_closing_date,
-                     article_text, expires_at)
+                    (article_url, headline, published_date,
+                     company_name, company_symbol, issue_type,
+                     total_issue_units, price_per_unit,
+                     opening_date_original, closing_date_original, issue_purpose,
+                     ai_status, ai_model, ai_processed_at, expires_at)
                 VALUES
-                    (:article_url, :headline, :published_date, :issue_date_ad, :date_check,
-                     :thumbnail_url, :company_name, :total_issue_units,
-                     :opening_original, :closing_original, :extended_closing,
-                     :article_text, NOW() + make_interval(days => :keep_days))
+                    (:article_url, :headline, :published_date,
+                     :company_name, :company_symbol, :issue_type,
+                     :total_issue_units, :price_per_unit,
+                     :opening_original, :closing_original, :issue_purpose,
+                     CAST(:ai_status AS text), :ai_model,
+                     CASE WHEN CAST(:ai_status AS text) = 'processed' THEN NOW() END,
+                     NOW() + make_interval(days => :keep_days))
                 ON CONFLICT DO NOTHING
                 RETURNING id
             """), {**row, "keep_days": KEEP_DAYS})
@@ -474,13 +554,10 @@ class IpoAlertCollector:
 
             card = self._find_card(link)
             m = date_re.search(clean_text(card.get_text(" ", strip=True)))
-            image = card.select_one("img")
-            src = (image.get("src") or image.get("data-src")) if image else None
             records.append({
                 "title": title,
                 "article_url": article_url,
                 "published_date": parse_listing_date(m.group(0) if m else None, article_url),
-                "thumbnail_url": urljoin(BASE_URL, src) if src else None,
             })
         return records
 
@@ -543,30 +620,25 @@ class IpoAlertCollector:
 
         dates = find_dates(body)
         issue = find_issue_date(body, dates)
-        info = {"opening": issue.original if issue else None, "issue_date_ad": None}
+        info = {"opening": issue.original if issue else None}
 
         if issue is None:
-            info["date_check"] = "published_today_no_date_in_text"
             return True, "no issue date in text; relying on published-today + 'from today'", info
 
         if issue.ad_date is None:
             if issue.calendar == "BS" and nepali_datetime is None:
-                info["date_check"] = "bs_unverified_install_nepali_datetime"
                 log.warning("nepali-datetime not installed; cannot verify BS date %r. "
                             "Run: pip install nepali-datetime", issue.original)
                 return True, "BS date not verifiable (library missing)", info
             return False, f"issue date {issue.original!r} is not a valid calendar date", {}
 
-        info["issue_date_ad"] = issue.ad_date
         if issue.ad_date != self.today:
             return False, (f"issue date {issue.original!r} = {issue.ad_date}, "
                            f"today is {self.today}"), {}
 
-        info["date_check"] = f"{issue.calendar.lower()}_match"
-        # closing / extended dates (text only, for the alert message)
+        # closing date (text only, fallback if the AI leaves it empty)
         info["closing"] = (date_after(body, r"clos(?:e|es|ing)\s+on", dates) or
                            date_after(body, r"scheduled\s+to\s+close", dates))
-        info["extended"] = date_after(body, r"extend\w*[^.]{0,60}?\b(?:to|until|till)\b", dates)
         return True, "issue date matches today", info
 
     # ---- main steps -------------------------------------------------------
@@ -607,23 +679,33 @@ class IpoAlertCollector:
             log.info("MATCH: %s | %s", title, reason)
 
             closing = info.get("closing")
-            extended = info.get("extended")
             row = {
                 "article_url": rec["article_url"],
                 "headline": title,
                 "published_date": self.today,
-                "issue_date_ad": info.get("issue_date_ad"),
-                "date_check": info.get("date_check"),
-                "thumbnail_url": rec.get("thumbnail_url"),
                 "company_name": company_from_headline(title),
+                "company_symbol": None,
+                "issue_type": "IPO",
                 "total_issue_units": units_from_headline(title),
+                "price_per_unit": None,
                 "opening_original": info.get("opening"),
                 "closing_original": closing.original if closing else None,
-                "extended_closing": extended.original if extended else None,
-                "article_text": body,
+                "issue_purpose": None,
+                "ai_status": "pending",
+                "ai_model": None,
             }
+            if self.use_ai and self.ai_left > 0:
+                self.ai_left -= 1
+                try:
+                    merge_ai(row, self.extract_details(title, rec["article_url"], body))
+                except Exception as exc:  # alert is still stored; retried later
+                    log.warning("AI failed, storing as pending: %s | %s", title, exc)
+                else:
+                    if row["ai_status"] == "processed":
+                        row["ai_model"] = self.model
+            del body, article_soup  # release article data
             if self.dry_run:
-                print(json.dumps({k: str(v) for k, v in row.items() if k != "article_text"},
+                print(json.dumps({k: str(v) for k, v in row.items()},
                                  indent=2, ensure_ascii=False))
                 inserted += 1
             elif self.insert_alert(row):
@@ -665,105 +747,113 @@ class IpoAlertCollector:
                     time.sleep(wait)
         raise RuntimeError(f"LLM failed after {LLM_RETRIES} attempts: {last_exc}")
 
-    def enrich_pending(self, limit: int = 20) -> None:
-        if not LLM_API_KEY:
-            log.warning("FREELLM_API_KEY not set; skipping AI enrichment.")
-            return
+    def enrich_pending(self, limit: int = 20) -> int:
+        """Retry rows still 'pending'/'error': re-fetch the article, run the AI
+        once, update the row. Nothing from the article is stored. Returns rows done."""
+        if not self.use_ai or limit <= 0 or self.dry_run:
+            return 0
         with engine.connect() as conn:
             rows = conn.execute(text("""
-                SELECT id, headline, article_url, article_text
+                SELECT id, headline, article_url
                 FROM ipo_alerts
-                WHERE ai_status IN ('pending', 'error')
-                  AND article_text IS NOT NULL AND article_text <> ''
-                  AND expires_at > NOW()
+                WHERE ai_status IN ('pending', 'error') AND expires_at > NOW()
                 ORDER BY created_at DESC
                 LIMIT :limit
             """), {"limit": limit}).all()
         log.info("Alerts waiting for AI details: %s", len(rows))
 
-        for alert_id, headline, url, body in rows:
+        done = 0
+        for alert_id, headline, url in rows:
             try:
-                user_content = (f"Headline: {headline}\nSource URL: {url}\n\n"
-                                f"Article text:\n{body[:12000]}")
-                data = parse_json_response(self.call_llm([
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_content},
-                ]))
+                soup = self.get(url)
+                body = self.extract_article_text(soup)
+                row = {k: None for k in ("company_name", "total_issue_units", "opening_original",
+                                         "closing_original", "issue_type", "company_symbol",
+                                         "price_per_unit", "issue_purpose")}
+                merge_ai(row, self.extract_details(headline, url, body))
+                del soup, body
                 with engine.begin() as conn:
                     conn.execute(text("""
                         UPDATE ipo_alerts SET
                             company_name = COALESCE(company_name, :company_name),
-                            company_symbol = :company_symbol,
-                            issue_type = :issue_type,
+                            company_symbol = COALESCE(:company_symbol, company_symbol),
+                            issue_type = COALESCE(:issue_type, issue_type),
                             total_issue_units = COALESCE(total_issue_units, :units),
-                            price_per_unit = :price,
-                            face_value = :face_value,
+                            price_per_unit = COALESCE(:price, price_per_unit),
                             opening_date_original = COALESCE(opening_date_original, :opening),
                             closing_date_original = COALESCE(closing_date_original, :closing),
-                            extended_closing_date = COALESCE(extended_closing_date, :extended),
-                            issue_purpose = :purpose,
+                            issue_purpose = COALESCE(:purpose, issue_purpose),
+                            ai_status = :status,
                             ai_model = :model,
-                            ai_processed_at = NOW(),
-                            ai_status = 'processed',
+                            ai_processed_at = CASE WHEN :status = 'processed' THEN NOW() END,
                             ai_error = NULL
                         WHERE id = :id
                     """), {
-                        "company_name": as_text(data.get("company_name")),
-                        "company_symbol": as_text(data.get("company_symbol")),
-                        "issue_type": as_text(data.get("issue_type")),
-                        "units": safe_integer(data.get("total_issue_units")),
-                        "price": safe_decimal(data.get("price_per_unit")),
-                        "face_value": safe_decimal(data.get("face_value")),
-                        "opening": as_text(data.get("opening_date")),
-                        "closing": as_text(data.get("closing_date")),
-                        "extended": as_text(data.get("extended_closing_date")),
-                        "purpose": as_text(data.get("issue_purpose")),
-                        "model": self.model,
-                        "id": alert_id,
+                        "company_name": row["company_name"], "company_symbol": row["company_symbol"],
+                        "issue_type": row["issue_type"], "units": row["total_issue_units"],
+                        "price": row["price_per_unit"], "opening": row["opening_original"],
+                        "closing": row["closing_original"], "purpose": row["issue_purpose"],
+                        "status": row["ai_status"], "model": self.model, "id": alert_id,
                     })
-                log.info("AI details saved: %s", headline)
-                time.sleep(0.5)
+                done += 1
+                log.info("AI details saved (%s): %s", row["ai_status"], headline)
             except Exception as exc:
-                log.exception("AI enrichment failed for %s: %s", url, exc)
+                log.warning("AI retry failed for %s: %s", url, exc)
                 try:
                     with engine.begin() as conn:
                         conn.execute(text(
                             "UPDATE ipo_alerts SET ai_status='error', ai_error=:e WHERE id=:id"),
-                            {"e": str(exc)[:2000], "id": alert_id})
+                            {"e": str(exc)[:200], "id": alert_id})
                 except Exception:
                     log.exception("Could not record AI error for id=%s", alert_id)
+        return done
+
+    def extract_details(self, headline: str, url: str, body: str) -> dict:
+        """One LLM call on the in-memory article text. Raises on failure."""
+        user_content = (f"Headline: {headline}\nSource URL: {url}\n\n"
+                        f"Article text:\n{body[:12000]}")
+        return parse_json_response(self.call_llm([
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]))
 
 
 def run_collection(
     *, delay: float = 1.5, ai_limit: int = 20, skip_ai: bool = False,
     dry_run: bool = False, run_date: date | None = None,
 ) -> int:
-    """Run one collection pass; shared by CLI and the Render web scheduler."""
+    """Run one collection pass; shared by CLI and the Render web scheduler.
+    Returns the number of new alerts (0 if another run is already active)."""
     today = run_date or datetime.now(NPT).date()
     if nepali_datetime is None:
         log.warning("nepali-datetime is not installed; BS issue dates can't be verified. pip install nepali-datetime")
-    if not dry_run and not check_database_connection():
-        raise RuntimeError("Cannot connect to the database. Check DATABASE_URL.")
-    try:
-        collector = IpoAlertCollector(today=today, delay=delay, dry_run=dry_run)
-        if not dry_run:
-            collector.purge_expired()
-        new_count = collector.collect()
-        log.info("New alerts this run: %s", new_count)
-        if not dry_run and not skip_ai:
-            collector.enrich_pending(limit=ai_limit)
-        return new_count
-    finally:
-        if not dry_run:
-            close_database_connection()
+    with single_run_lock() as owned:
+        if not owned:
+            log.warning("Another IPO collector run is active; skipping this run.")
+            return 0
+        if not dry_run and not check_database_connection():
+            raise RuntimeError("Cannot connect to the database. Check DATABASE_URL.")
+        try:
+            collector = IpoAlertCollector(today=today, delay=delay, dry_run=dry_run,
+                                          skip_ai=skip_ai, ai_limit=ai_limit)
+            if not dry_run:
+                collector.purge_expired()
+            new_count = collector.collect()
+            log.info("New alerts this run: %s", new_count)
+            if not dry_run:
+                collector.enrich_pending(limit=collector.ai_left)
+            return new_count
+        finally:
+            if not dry_run:
+                close_database_connection()
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="IPO alert collector (general-public openings, today only)")
     parser.add_argument("--delay", type=float, default=1.5)
-    parser.add_argument("--ai-limit", type=int, default=20)
+    parser.add_argument("--ai-limit", type=int, default=20, help="Max AI calls per run")
     parser.add_argument("--skip-ai", action="store_true", help="Do not call the LLM")
-    parser.add_argument("--dry-run", action="store_true", help="Print matches; no database writes, no AI")
+    parser.add_argument("--dry-run", action="store_true", help="Print matches; no database writes (AI still runs if a key is set)")
     parser.add_argument("--date", default=None, help="Pretend today is YYYY-MM-DD (for testing with a past day)")
     args = parser.parse_args(argv)
     run_collection(

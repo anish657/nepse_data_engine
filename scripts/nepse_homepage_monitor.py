@@ -36,6 +36,7 @@ _PROJECT_PARENT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_PARENT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_PARENT))
 
+from common.chrome_flags import apply_lean_args
 from selenium import webdriver
 from selenium.common.exceptions import (
     InvalidSessionIdException,
@@ -66,7 +67,9 @@ MAX_ATTEMPTS_PER_CYCLE = 3       # bounded, never an infinite retry loop
 BACKOFF_SECONDS = (2.0, 5.0)     # delays between attempts within a cycle
 RESTART_BROWSER_AFTER = 3        # consecutive failed cycles before new Chrome
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 20  # cycles; 0 disables the circuit breaker
-DIAG_KEEP_LAST = 40              # diagnostic bundles kept on disk
+DIAG_KEEP_LAST = 10              # diagnostic bundles kept on disk (Render's disk is small)
+DIAG_FULL = os.environ.get("NEPSE_DIAG_FULL", "0").strip().lower() in ("1", "true", "yes", "on")   # also save page HTML + screenshot
+DIAG_PERF_LOG = os.environ.get("NEPSE_DIAG_PERF", "0").strip().lower() in ("1", "true", "yes", "on")  # Chrome network log (grows in memory)
 DIAG_DIR = Path(os.environ.get("NEPSE_DIAG_DIR", "artifacts/nepse_diagnostics"))
 
 # CSS selectors in ONE place so a DOM change is a one-line fix.
@@ -416,14 +419,15 @@ def collect_diagnostics(driver, kind: FailureKind, detail: str, probe: dict | No
                     info[name] = fn()
                 except Exception as exc:  # driver may be dead; keep going
                     info[name] = f"<unavailable: {type(exc).__name__}>"
-            try:
-                stem.with_suffix(".html").write_text(driver.page_source or "", encoding="utf-8")
-            except Exception:
-                log.debug("page_source unavailable", exc_info=True)
-            try:
-                driver.save_screenshot(str(stem.with_suffix(".png")))
-            except Exception:
-                log.debug("screenshot unavailable", exc_info=True)
+            if DIAG_FULL:       # full page HTML + screenshot only when explicitly requested
+                try:
+                    stem.with_suffix(".html").write_text(driver.page_source or "", encoding="utf-8")
+                except Exception:
+                    log.debug("page_source unavailable", exc_info=True)
+                try:
+                    driver.save_screenshot(str(stem.with_suffix(".png")))
+                except Exception:
+                    log.debug("screenshot unavailable", exc_info=True)
         stem.with_suffix(".json").write_text(json.dumps(info, indent=2, default=str, ensure_ascii=False),
                                              encoding="utf-8")
         _prune_diagnostics(DIAG_DIR)
@@ -465,8 +469,14 @@ def make_driver(
         options.add_argument("--lang=en-US")
         if disable_http2:
             options.add_argument("--disable-http2")
-        # Chrome-only diagnostic logs.
-        options.set_capability("goog:loggingPrefs", {"browser": "ALL", "performance": "ALL"})
+        apply_lean_args(options)
+        options.add_experimental_option("prefs", {"profile.managed_default_content_settings.images": 2})
+        # Diagnostic logs. chromedriver buffers every network event of the "performance" log in memory until it
+        # is read, and this loop only reads it after a failure - so it is opt-in (NEPSE_DIAG_PERF=1).
+        prefs = {"browser": "SEVERE"}
+        if DIAG_PERF_LOG:
+            prefs["performance"] = "ALL"
+        options.set_capability("goog:loggingPrefs", prefs)
         driver = webdriver.Chrome(options=options)
     else:
         raise ValueError(f"Unsupported browser: {browser}. Choose firefox or chrome.")
@@ -484,8 +494,10 @@ class BrowserSession:
         factory=make_driver,
         disable_http2: bool = False,
         browser: str = "firefox",
+        per_cycle: bool = False,
     ):
         self.headless = headless
+        self.per_cycle = per_cycle          # True: no browser is kept between two collection cycles
         self.disable_http2 = disable_http2
         self.browser = browser.lower()
         self.factory = factory
@@ -505,6 +517,11 @@ class BrowserSession:
         log.warning("Restarting %s: %s", self.browser.capitalize(), reason)
         self.quit()
         self.ensure()
+
+    def release_after_cycle(self):
+        """Per-cycle mode: close the browser once a cycle is over so it does not sit idle between cycles."""
+        if self.per_cycle:
+            self.quit()
 
     def quit(self):
         if self.driver is not None:
@@ -780,7 +797,10 @@ def poll_session(browser: BrowserSession, writer: PostgresWriter, max_consecutiv
         now = now_npt()
         if now > session_end_for(now):
             return 0
-        result = capture_once(browser, writer)
+        try:
+            result = capture_once(browser, writer)
+        finally:
+            browser.release_after_cycle()
         if result.ok:
             consecutive = 0
         else:
@@ -802,7 +822,8 @@ def poll_session(browser: BrowserSession, writer: PostgresWriter, max_consecutiv
 
 def run(args) -> int:
     writer = PostgresWriter()  # slow startup work first: Ctrl+C here raises normally
-    browser = BrowserSession(headless=not args.show_browser, disable_http2=args.disable_http2, browser=args.browser)
+    browser = BrowserSession(headless=not args.show_browser, disable_http2=args.disable_http2, browser=args.browser,
+                             per_cycle=args.browser_mode == "per-cycle")
     # Install graceful-shutdown handlers only once startup is complete, so an
     # interrupt during DB connect is not silently swallowed.
     signal.signal(signal.SIGINT, stop_handler)
@@ -850,6 +871,11 @@ def parse_args(argv=None):
     parser.add_argument("--show-browser", action="store_true", help="show the selected browser instead of running headless")
     parser.add_argument("--disable-http2", action="store_true",
                         help="Chrome only: use HTTP/1.1 to work around ERR_HTTP2_PROTOCOL_ERROR")
+    parser.add_argument("--browser-mode", choices=("persistent", "per-cycle"),
+                        default=os.environ.get("MONITOR_BROWSER_MODE", "persistent"),
+                        help="persistent: keep one browser for the whole session (default). per-cycle: start it for each "
+                             "minute's capture and close it right after (the page is reloaded every cycle anyway), so no "
+                             "idle browser holds memory in between. Env: MONITOR_BROWSER_MODE")
     parser.add_argument("--exit-when-closed", action="store_true",
                         help="exit 0 outside the trading window / after it ends (use in CI instead of sleeping)")
     parser.add_argument("--max-consecutive-failures", type=int, default=DEFAULT_MAX_CONSECUTIVE_FAILURES,

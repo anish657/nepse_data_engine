@@ -12,3 +12,8 @@ __pycache__
 *.sqlite
 *.sqlite3
 tests
+requirements-dev.txt
+requirements-analytics.txt
+signal_calculator
+db
+*.md

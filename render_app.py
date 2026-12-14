@@ -11,11 +11,13 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -25,11 +27,14 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from common import procmon  # noqa: E402  (dependency-free /proc helpers)
 SUPERVISOR = ROOT / "scripts" / "main.py"
 log = logging.getLogger("render_app")
 
 engine_process: subprocess.Popen | None = None
 restart_task: asyncio.Task | None = None
+memory_task: asyncio.Task | None = None
 stopping = False
 
 NPT = ZoneInfo("Asia/Kathmandu")
@@ -39,6 +44,13 @@ ipo_scheduler: BackgroundScheduler | None = None
 ipo_last_run_at: str | None = None
 ipo_last_status = "not_started"
 ipo_last_error: str | None = None
+_ipo_run_lock = threading.Lock()      # the cron job and the startup-recovery job must never run side by side
+
+# Render hosts exactly this application in the container, so leftover browsers / workers are always ours.
+ON_RENDER = os.environ.get("RENDER", "").lower() == "true" or os.environ.get("NEPSE_KILL_LEFTOVERS") == "1"
+MEMORY_LOG_SECONDS = max(60, int(os.environ.get("MEMORY_LOG_SECONDS", "600")))
+SHUTDOWN_GRACE_SECONDS = float(os.environ.get("SHUTDOWN_GRACE_SECONDS", "20"))
+last_memory: dict = {}
 
 
 def _runtime_env() -> dict[str, str]:
@@ -49,12 +61,28 @@ def _runtime_env() -> dict[str, str]:
     env.setdefault("MONITOR_ARGS", "--browser chrome")
     env.setdefault("TZ", "Asia/Kathmandu")
     env.setdefault("PYTHONUNBUFFERED", "1")
+    # A crashed worker is restarted by the supervisor on its own (backoff), not by tearing everything down.
+    env.setdefault("SUPERVISOR_RESTART_WORKERS", "1")
+    env.setdefault("SHUTDOWN_GRACE_SECONDS", str(int(SHUTDOWN_GRACE_SECONDS)))
+    # No idle Chromium for the homepage monitor between its once-a-minute captures (set to "persistent" to undo).
+    env.setdefault("MONITOR_BROWSER_MODE", "per-cycle")
+    env.setdefault("MALLOC_ARENA_MAX", "2")     # glibc: fewer per-thread arenas -> lower RSS in the Python workers
     return env
+
+
+def _sweep_leftovers(why: str) -> None:
+    """Kill browsers / drivers / workers that outlived their supervisor (SIGKILL, crash, OOM kill)."""
+    if not ON_RENDER:
+        return
+    killed = procmon.kill_leftovers()
+    if killed:
+        log.warning("Killed %d leftover browser/worker process(es) (%s): %s", len(killed), why, killed)
 
 
 def _start_engine() -> subprocess.Popen:
     if not SUPERVISOR.is_file():
         raise RuntimeError(f"Engine supervisor not found: {SUPERVISOR}")
+    _sweep_leftovers("before starting the supervisor")
     log.info("Starting floorsheet + homepage supervisor")
     return subprocess.Popen(
         [sys.executable, str(SUPERVISOR)],
@@ -68,22 +96,40 @@ def _start_engine() -> subprocess.Popen:
 
 async def _supervise() -> None:
     global engine_process
+    quick_failures = 0
+    started_at = asyncio.get_running_loop().time()
     while not stopping:
         if engine_process is None or engine_process.poll() is not None:
             if engine_process is not None:
-                log.error("Scraper supervisor exited with code %s; restarting in 15 seconds",
+                log.error("Scraper supervisor exited with code %s; restarting soon",
                           engine_process.returncode)
-            await asyncio.sleep(15)
+                await asyncio.to_thread(_sweep_leftovers, "supervisor exited")
+            lived = asyncio.get_running_loop().time() - started_at
+            quick_failures = quick_failures + 1 if lived < 120 else 0
+            await asyncio.sleep(min(15 * (2 ** max(quick_failures - 1, 0)), 120))   # 15s, 30s, 60s, 120s max
             if stopping:
                 break
             try:
                 engine_process = _start_engine()
+                started_at = asyncio.get_running_loop().time()
             except Exception:
                 log.exception("Could not start scraper supervisor")
                 await asyncio.sleep(30)
                 continue
 
         await asyncio.sleep(5)
+
+
+async def _memory_logger() -> None:
+    """One log line every MEMORY_LOG_SECONDS: RSS per role (web app, supervisor, workers, chromium, chromedriver)."""
+    global last_memory
+    while not stopping:
+        try:
+            last_memory = await asyncio.to_thread(procmon.memory_report)
+            log.info(procmon.format_report(last_memory))
+        except Exception:
+            log.exception("memory report failed")
+        await asyncio.sleep(MEMORY_LOG_SECONDS)
 
 
 def _stop_process_group(proc: subprocess.Popen) -> None:
@@ -94,7 +140,7 @@ def _stop_process_group(proc: subprocess.Popen) -> None:
     except ProcessLookupError:
         return
     try:
-        proc.wait(timeout=30)
+        proc.wait(timeout=SHUTDOWN_GRACE_SECONDS + 8)   # the supervisor's own grace period + time to SIGKILL its workers
     except subprocess.TimeoutExpired:
         log.warning("Engine did not stop gracefully; sending SIGKILL")
         try:
@@ -102,6 +148,7 @@ def _stop_process_group(proc: subprocess.Popen) -> None:
         except ProcessLookupError:
             pass
         proc.wait(timeout=5)
+    _sweep_leftovers("shutdown")        # workers run in their own sessions: make sure no Chromium survives
 
 
 def _ipo_slot(now: datetime) -> datetime:
@@ -122,6 +169,7 @@ def _ensure_ipo_run_table() -> None:
                 error TEXT
             )
         """)
+        conn.exec_driver_sql("DELETE FROM ipo_collection_runs WHERE slot_start < NOW() - INTERVAL '7 days'")
 
 
 def _claim_ipo_slot(slot_start: datetime) -> bool:
@@ -164,6 +212,17 @@ def _finish_ipo_slot(slot_start: datetime, status: str, error: str | None = None
 def _run_ipo_collection() -> None:
     """Run the existing IPO collector once for the current half-hour slot."""
     global ipo_last_run_at, ipo_last_status, ipo_last_error
+    if not _ipo_run_lock.acquire(blocking=False):
+        log.info("IPO collection already running in this process; skipping this trigger.")
+        return
+    try:
+        _run_ipo_collection_locked()
+    finally:
+        _ipo_run_lock.release()
+
+
+def _run_ipo_collection_locked() -> None:
+    global ipo_last_run_at, ipo_last_status, ipo_last_error
     now = datetime.now(NPT)
     if not IPO_START <= now.time().replace(tzinfo=None) <= IPO_END:
         log.info("IPO collection outside 06:00–18:00 NPT; skipping.")
@@ -199,7 +258,8 @@ def _run_ipo_collection() -> None:
 
 
 def _start_ipo_scheduler() -> BackgroundScheduler:
-    scheduler = BackgroundScheduler(timezone=NPT)
+    # ONE worker thread: two IPO jobs can never run concurrently, and no idle thread pool is kept around.
+    scheduler = BackgroundScheduler(timezone=NPT, executors={"default": ThreadPoolExecutor(1)})
     scheduler.add_job(
         _run_ipo_collection,
         trigger=CronTrigger(hour="6-18", minute="0,30", timezone=NPT),
@@ -224,15 +284,26 @@ def _start_ipo_scheduler() -> BackgroundScheduler:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine_process, restart_task, stopping, ipo_scheduler
+    global engine_process, restart_task, memory_task, stopping, ipo_scheduler
     stopping = False
-    engine_process = _start_engine()
+    try:
+        engine_process = _start_engine()
+    except Exception:       # keep /healthz alive; _supervise() keeps retrying
+        log.exception("First start of the scraper supervisor failed")
+        engine_process = None
     ipo_scheduler = _start_ipo_scheduler()
     restart_task = asyncio.create_task(_supervise())
+    memory_task = asyncio.create_task(_memory_logger())
     try:
         yield
     finally:
         stopping = True
+        if memory_task:
+            memory_task.cancel()
+            try:
+                await memory_task
+            except asyncio.CancelledError:
+                pass
         if ipo_scheduler:
             ipo_scheduler.shutdown(wait=False)
             ipo_scheduler = None
@@ -276,6 +347,7 @@ async def status():
         "ipo_last_run_at": ipo_last_run_at,
         "ipo_last_status": ipo_last_status,
         "ipo_last_error": ipo_last_error,
+        "memory": last_memory or None,          # refreshed every MEMORY_LOG_SECONDS (default 600s)
     }
     healthy = scraper_running
     return JSONResponse(payload, status_code=200 if healthy else 503)

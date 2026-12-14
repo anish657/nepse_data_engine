@@ -1,0 +1,16 @@
+# Offline analysis / reporting / notebooks (signal_calculator, broker & report notebooks).
+# NOT needed by the Render service or the scrapers - install only on your own machine:
+#     pip install -r requirements.txt -r requirements-analytics.txt
+-r requirements.txt
+pandas
+numpy
+scipy
+networkx
+openpyxl
+matplotlib
+jinja2
+reportlab
+pypdf
+nbconvert
+ipykernel
+snowflake-connector-python[pandas]

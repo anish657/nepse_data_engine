@@ -151,6 +151,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(1, str(Path(__file__).resolve().parent))
 import floorsheet_backup
+from common.chrome_flags import apply_lean_args
 from bs4 import BeautifulSoup
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -1184,6 +1185,7 @@ def build_driver(perf_log: bool = False):
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
     chrome_options.page_load_strategy = "eager"      # do not wait for images / subresources
     chrome_options.add_experimental_option("prefs", {"profile.managed_default_content_settings.images": 2})
+    apply_lean_args(chrome_options)                  # memory-lean switches (NEPSE_CHROME_LEAN=0 disables them)
     chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
     chrome_options.add_experimental_option("useAutomationExtension", False)
 
@@ -1205,12 +1207,18 @@ def dump_debug_artifacts(driver, tag):
     actually be diagnosed instead of just logging 'not found'. These get
     written next to the script; upload them as a workflow artifact (see the
     actions/upload-artifact step suggested in the accompanying notes)."""
+    if os.environ.get("NEPSE_DEBUG_ARTIFACTS", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        return          # off by default: a 500-row page is megabytes of HTML and Render's disk is small
     debug_dir = Path(__file__).resolve().parent / "_debug"
     debug_dir.mkdir(exist_ok=True)
     try:
         driver.save_screenshot(str(debug_dir / f"{tag}.png"))
         (debug_dir / f"{tag}.html").write_text(driver.page_source, encoding="utf-8")
         _log(f"  [debug] saved {tag}.png / {tag}.html -> {debug_dir}")
+        old = sorted((p for p in debug_dir.iterdir() if p.suffix in (".png", ".html")),
+                     key=lambda p: p.stat().st_mtime)
+        for p in old[:-10]:                          # keep only the 10 newest files
+            p.unlink(missing_ok=True)
     except Exception as e:
         _log(f"  [debug] could not save debug artifacts: {e}")
 

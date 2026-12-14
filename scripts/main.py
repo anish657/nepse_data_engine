@@ -31,6 +31,11 @@ Environment (all optional):
   MONITOR_MAX_WAIT_MINUTES  like the scraper's --max-wait-minutes: if the monitor's start is more than
                           this many minutes away, do not start it at all (default: off, negative = off)
   SHUTDOWN_GRACE_SECONDS  grace after a stop signal before SIGKILL (default 25)
+  SUPERVISOR_RESTART_WORKERS  1 = persistent hosting (Render): a worker that exits for ANY reason while no stop was
+                          requested is restarted on its own after a backoff, without touching the other worker.
+                          Default 0 = one-shot CI behaviour (a failed worker is reported, never restarted).
+  SUPERVISOR_RESTART_MIN_SECONDS / _MAX_SECONDS   restart backoff, doubled per quick failure (default 10 / 300)
+  SUPERVISOR_STABLE_SECONDS   a worker that ran this long resets its backoff (default 600)
 """
 from __future__ import annotations
 
@@ -75,6 +80,10 @@ class Worker:
     started: bool = False
     reported: bool = False
     env_extra: dict = field(default_factory=dict)
+    launched_at: float = 0.0                  # time.monotonic() of the last launch
+    restarts: int = 0
+    backoff: float = 0.0
+    restart_at: float | None = None
 
     @property
     def running(self) -> bool:
@@ -171,10 +180,12 @@ def _launch(worker: Worker) -> None:
         )
     except Exception:
         log.exception("could not start worker %s", worker.name)
+        worker.launched_at = time.monotonic()
         worker.rc = 127
         worker.started = True
         return
     worker.started = True
+    worker.launched_at = time.monotonic()
     worker.pump = threading.Thread(target=_pump, args=(worker,), name=f"pump-{worker.name}", daemon=True)
     worker.pump.start()
 
@@ -220,6 +231,28 @@ def _report_exit(worker: Worker, others: list[Worker]) -> None:
     gha("error", f"NEPSE supervisor: {msg}")
 
 
+def _maybe_restart(w: Worker, min_s: float, max_s: float, stable_s: float) -> None:
+    """Persistent hosting only: bring a dead worker back after an exponential backoff.
+    The worker's process group was already SIGKILLed by _reap, so no browser from the old run survives."""
+    now = time.monotonic()
+    if w.rc is None:
+        if w.proc is not None and w.backoff and now - w.launched_at >= stable_s:
+            w.backoff = 0.0                         # it has been healthy for a while: forgive earlier crashes
+        return
+    if w.restart_at is None:
+        if now - w.launched_at >= stable_s:
+            w.backoff = 0.0
+        w.backoff = min_s if not w.backoff else min(w.backoff * 2, max_s)
+        w.restart_at = now + w.backoff
+        log.warning("worker %s exited with code %s after %.0fs; restarting in %.0fs (restart #%d)",
+                    w.name, w.rc, now - w.launched_at, w.backoff, w.restarts + 1)
+    elif now >= w.restart_at:
+        w.restarts += 1
+        w.proc = w.pump = w.rc = w.restart_at = None
+        w.started = w.reported = False
+        w.start_at = None                           # relaunch at once; the worker waits for its own session itself
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -237,6 +270,10 @@ def main() -> int:
             return 2
 
     grace = float(os.environ.get("SHUTDOWN_GRACE_SECONDS", "25"))
+    restart_on = os.environ.get("SUPERVISOR_RESTART_WORKERS", "0").strip().lower() in ("1", "true", "yes", "on")
+    r_min = float(os.environ.get("SUPERVISOR_RESTART_MIN_SECONDS", "10"))
+    r_max = float(os.environ.get("SUPERVISOR_RESTART_MAX_SECONDS", "300"))
+    r_stable = float(os.environ.get("SUPERVISOR_STABLE_SECONDS", "600"))
     workers = [
         Worker("floorsheet", FLOORSHEET_FILE, _split("FLOORSHEET_ARGS", "--mode github")),
         Worker("monitor", MONITOR_FILE, _split("MONITOR_ARGS", "--exit-when-closed")),
@@ -267,7 +304,9 @@ def main() -> int:
                     _launch(w)
                 _reap(w)
                 _report_exit(w, [o for o in workers if o is not w])
-            if all(w.started and w.rc is not None for w in workers):
+                if restart_on and not _stop_requested.is_set():
+                    _maybe_restart(w, r_min, r_max, r_stable)
+            if not restart_on and all(w.started and w.rc is not None for w in workers):
                 break
             _stop_requested.wait(POLL_SECONDS)
     finally:

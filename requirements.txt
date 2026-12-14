@@ -1,51 +1,23 @@
-# ---- Core DB / config (common/db.py) ----
-SQLAlchemy>=2.0
-psycopg[binary]>=3.2
-pydantic-settings>=2.0
+# PRODUCTION runtime only (Render web service + GitHub Actions scrapers).
+# Every package below is imported by render_app.py, scripts/*.py or common/*.py.
+# Notebook / analytics / test packages live in requirements-analytics.txt and requirements-dev.txt.
+
+# ---- Database / config (common/config.py, common/db.py, floorsheet bulk upserts) ----
+SQLAlchemy>=2.0,<3
+psycopg2-binary>=2.9        # driver used by common/db.py and execute_values bulk upserts
+pydantic-settings>=2.0      # also provides python-dotenv for the .env file
 python-dotenv>=1.0
-tenacity
-tzdata                      # Asia/Kathmandu time zone (floorsheet engine)
+tzdata                      # Asia/Kathmandu zone data (slim images ship none)
 
-# ---- Floorsheet engine (floorsheet_scrapper.py) ----
-selenium>=4.6,<5            # 4.6+ finds chromedriver itself (webdriver-manager is not needed)
-beautifulsoup4
-lxml
+# ---- Browser scrapers (floorsheet_scrapper.py, nepse_homepage_monitor.py) ----
+selenium>=4.6,<5            # 4.6+ finds the system chromedriver itself (no webdriver-manager)
 
-APScheduler>=3.10,<4.0
-
-# ---- HTTP ----
-httpx
+# ---- IPO news collector (requests + BeautifulSoup + BS->AD dates; no browser) ----
 requests
+beautifulsoup4              # parsed with the built-in html.parser (no lxml needed)
+nepali-datetime             # Bikram Sambat -> AD verification of IPO opening dates
 
-# ---- Data / analysis ----
-pandas
-numpy
-scipy
-networkx
-openpyxl
-
-# ---- Reports / notebooks ----
-matplotlib
-jinja2
-reportlab
-pypdf
-nbconvert
-ipykernel
-
-# ---- Other integrations ----
-snowflake-connector-python[pandas]
-webdriver-manager
-
-
-# ---- Tests ----
-pytest
-
-# Render HTTP health service
+# ---- Render web service ----
+APScheduler>=3.10,<4.0
 fastapi>=0.110,<1.0
-uvicorn[standard]>=0.27,<1.0
-
-# Required by floorsheet bulk upserts (psycopg2.extras.execute_values)
-psycopg2-binary>=2.9
-
-# IPO news date verification (Nepali Bikram Sambat -> AD)
-nepali-datetime
+uvicorn>=0.27,<1.0          # plain uvicorn: asyncio + h11 is plenty for /healthz and /status
