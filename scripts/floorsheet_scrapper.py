@@ -106,15 +106,8 @@ Behaviour
   - After 15:05 NPT a completeness check re-reads the whole floorsheet, logs a WARNING for every
     trade the local store was missing (and stores it), then the day is finalized.
   - Browser restarts log the contract no. / SN the scrape resumes after.
-  - Smart resume of deep walks (RESUME_SKIP_ENABLED, --no-resume-skip): the floorsheet lists the NEWEST trade first, so
-    a walk that must go beyond the first pages (an ordering anomaly forced a full walk, see _walk_once) re-reads
-    pages the store already holds. When the day has stored contracts AND a valid persistent checkpoint
-    (meta resume_ckpt:<date>, written only after a walk that reached the final page was persisted), the walk reads the
-    top pages as before, then jumps FORWARD to max(1, estimated_last_page - RESUME_OVERLAP_PAGES) and continues
-    page by page to the final page. The overlap is deliberately small (3 pages) to reduce end-of-session rescans. The estimate is ceil(known contracts / page size). Skipped pages
-    are accounted for by COUNT: stored + newly read contracts must equal the rows the site lists
-    ((final page - 1) * page size + rows on the final page); otherwise (or on any navigation / SN / numbering
-    problem) the walk is repeated as a normal full walk from page 1. verify_day() always does full walks.
+  - Smart resume (RESUME_SKIP_ENABLED, --no-resume-skip) is INACTIVE: _walk_once never calls the planner. Normal
+    polling stops after CONFIRM_KNOWN_PAGES pages with nothing new, and recovery / post-close walks read every page.
   - Cycles run at hh:mm:03 every minute.
   - Structured events (grep EVENT=): ENGINE_STARTED CURRENT_TIME_CHECK WAITING_FOR_PREOPEN_DATA PREOPEN_DATA_CHECK
     PREOPEN_DATA_AVAILABLE PREOPEN_DATA_STORED PREOPEN_DATA_DELAYED WAITING_FOR_CONTINUOUS_SESSION
@@ -183,7 +176,7 @@ PAGE_SIZE_WAIT_SECONDS = 10      # per attempt: wait for the table to show the n
 ASOF_WAIT_SECONDS = 20           # wait for a valid "As of" date + time
 EMPTY_PAGE_WAIT_SECONDS = 8      # how long to wait for rows after loading the page
 MAX_PAGES_PER_CYCLE = 400        # safety stop for first-time / reconciliation full scans
-MAX_INCREMENTAL_PAGES_PER_CYCLE = 6  # normal polling: at most 6 x 500 rows, then refresh from page 1
+CONFIRM_KNOWN_PAGES = 3          # normal polling: stop after this many pages in a row with no new contract
 DOM_POLL_SECONDS = 0.2           # poll / settle interval while waiting for the table
 
 # Warm page: keep the page open and refresh it with its Filter button instead of driver.get()
@@ -236,7 +229,7 @@ BACKUP_SHUTDOWN_BUDGET_SECONDS = 10   # time for one last backup while releasing
 REPEATED_PAGE_OVERLAP = 0.9        # a page sharing >= this share of its contracts with the page before it is a repeated page
 FINAL_VERIFY_ATTEMPTS = 3          # full scans tried after the close to get one that is verified (As-of stable)
 
-# Smart resume of deep walks (ResumePlan / _walk_once / SeleniumPager.goto_page). Environment FLOORSHEET_RESUME_SKIP=0
+# INACTIVE (never called by _walk_once). Smart resume of deep walks (ResumePlan / _walk_once / SeleniumPager.goto_page). Environment FLOORSHEET_RESUME_SKIP=0
 # or --no-resume-skip turns it off: every deep walk then reads every page from page 1, exactly as before.
 RESUME_SKIP_ENABLED = os.environ.get("FLOORSHEET_RESUME_SKIP", "1").strip().lower() not in ("0", "false", "no", "off")
 RESUME_MIN_LAST_PAGE = 8           # avoid jumping on small floorsheets; use direct resume for deeper scans
@@ -2240,8 +2233,7 @@ def collect_new_rows(
       * ordering anomaly              -> the walk continues to the final page (no early stop), report UNCERTAIN;
       * As-of moved during the walk   -> NO retry loop and NO discard: the valid rows are returned, the report is
                                          UNCERTAIN, and the post-close full scans reconcile the day;
-      * normal incremental polling reads at most MAX_INCREMENTAL_PAGES_PER_CYCLE pages (6 x 500), then refreshes
-        and starts again at page 1; mixed contract ordering never forces a walk to the final page;
+      * normal incremental polling stops after CONFIRM_KNOWN_PAGES pages in a row with nothing new (no page cap);
       * unseen rows below a stored boundary on the same page are retained, not treated as an ordering anomaly;
       * first-time collection and explicit post-close reconciliation remain full scans.
     """
@@ -2381,6 +2373,7 @@ def _walk_once(pager, seen_for, expected_date, previous_day_check, holder, resum
     full_walk = not prior_seen          # nothing stored yet: every page is needed
     final_reached = False
     stopped_on_known = False
+    known_streak = 0                    # pages in a row that held only stored contracts
     rs = _ResumeRun()
 
     while page < MAX_PAGES_PER_CYCLE:
@@ -2465,21 +2458,14 @@ def _walk_once(pager, seen_for, expected_date, previous_day_check, holder, resum
             log.info("[RESUME] Page %d loaded and validated (requested %d, displayed %d, SN %s..%s)", page,
                      rs.landing, page, stat.sn_first, stat.sn_last)
             rs.landing = None
-        # In normal polling, NEPSE's mixed/unstable ordering is not a reason to walk to the
-        # bottom. We use a bounded six-page window and refresh from page 1 on the next cycle.
-        # First-time collection (full_walk=True) and explicit reconciliation still scan fully.
-        if prior_seen and not full_walk and page >= MAX_INCREMENTAL_PAGES_PER_CYCLE:
-            stopped_on_known = True  # intentional bounded incremental stop; not a completeness claim
-            if not v.new_rows:
-                v.report.notes.append(
-                    f"no new contracts found in {page} pages; refreshing and restarting from page 1"
-                )
-            else:
-                v.report.notes.append(
-                    f"incremental page limit reached ({page}); refreshing and restarting from page 1"
-                )
-            log.info("[SCAN] Incremental limit reached: %d pages (%d rows); refreshing next cycle",
-                     page, v.report.rows_read)
+        # Newest trades are listed first. Stop only after CONFIRM_KNOWN_PAGES pages in a row hold nothing new; any new
+        # row restarts the count. No page cap, so a large gap (restart, outage) is followed until stored rows are reached.
+        # Not used when the site lists oldest first. An empty store and the post-close check still read every page.
+        known_streak = known_streak + 1 if stat.known and not stat.new else 0
+        if prior_seen and result.direction != "asc" and known_streak >= CONFIRM_KNOWN_PAGES:
+            stopped_on_known = True
+            v.report.notes.append(f"{known_streak} pages in a row hold only stored contracts: stopped at page {page}")
+            log.info("[SCAN] Stored data confirmed at page %d (%d new row(s)); stopping", page, len(v.new_rows))
             break
 
         # A deep walk with stored rows: skip the pages the store already holds (smart resume, once per walk).
@@ -3019,6 +3005,7 @@ class Engine:
         self._meta_sent: dict[str, str] = {}                        # recovery markers already mirrored
         self._full_walk_day: date | None = None                     # restored from backup: re-read the whole day once
         self._full_walk_tries = 0
+        self.last_cycle_ok = True            # False = the last daily cycle failed (drives the exit code)
 
     # ---- lazily opened resources ---------------------------------------
     @property
@@ -3237,7 +3224,7 @@ class Engine:
             "last_page": -(-rep.site_rows // size), "site_rows": rep.site_rows, "known_count": known,
             "last_contract": newest[0] if newest else None, "kind": rep.kind,
             "asof": rep.asof_end.isoformat() if rep.asof_end else None, "saved_at": utc_now().isoformat()}))
-        log.info("[RESUME] checkpoint saved: last page %d, %d site row(s), %d known contract(s)",
+        log.debug("[RESUME] checkpoint saved (unused, resume inactive): last page %d, %d site row(s), %d known contract(s)",
                  -(-rep.site_rows // size), rep.site_rows, known)
 
     def fetch(self, expected_date: date | None) -> ScrapeResult:
@@ -3568,11 +3555,13 @@ class Engine:
         self.store.set_meta(f"final:{d.isoformat()}", "1")
         log.info("daily closing prices FINAL for %s", d)
 
-    def finalize_pending_days(self) -> None:
+    def finalize_pending_days(self, include_today: bool = True) -> None:
         now = npt_now()
         for d in self.store.dates_with_trades():
             if d < NEW_SCHEDULE_FROM or d > now.date() or (d == now.date() and now < at(d, MARKET_CLOSE)):
                 continue
+            if d == now.date() and not include_today:
+                continue            # today is finalized only by finish(), after its own checks
             self.finalize_day(d)
 
     # ---- main loop ------------------------------------------------------
@@ -3582,7 +3571,7 @@ class Engine:
         set_log_context(stage="recovery")
         ev("RECOVERY_STARTED", msg="startup recovery: pending PostgreSQL sync, daily price finalization")
         self.safe(self.sync_daily, "market_snapshot sync")
-        self.safe(self.finalize_pending_days, "daily price finalization")
+        self.safe(lambda: self.finalize_pending_days(include_today=False), "daily price finalization")
         ev("RECOVERY_COMPLETED", msg="startup recovery finished")
 
     def verify_day(self) -> None:
@@ -3664,19 +3653,30 @@ class Engine:
             log.warning("SN is not contiguous: max SN %d vs %d rows read from the site", site_max_sn, site_total)
         return frozenset(r.contract_no for r in site)
 
-    def catch_up(self) -> None:
+    def catch_up(self) -> bool:
         """Started after the close of a trading day: one full scrape stores every trade of the day."""
         if self.scrape_and_sync() is None:
             log.error("catch-up scrape failed; today's trades were NOT stored")
+            return False
         elif self.last_state == MarketState.PREVIOUS_DAY_DATA:
             log.info("floorsheet has no trades dated %s: not a trading day", npt_now().date())
+        return True
 
-    def finish(self, verify: bool = True) -> bool:
-        """Finalize the day. Returns True when everything was synchronized (no PostgreSQL error left over); only
-        then does the caller mark the daily cycle as done - otherwise a rerun / the next start retries."""
+    def finish(self, verify: bool = True, scraped: bool = True) -> bool:
+        """Finalize the day. Returns True when the scrape and completeness check succeeded and everything was
+        synchronized; only then does the caller mark the daily cycle as done - otherwise a rerun / the next start retries."""
         set_log_context(stage="finalization")
+        today = npt_now().date()
         if verify and not self.force:
+            if self.seen_for(today):
+                self._set_confirmed(today, False)    # an earlier scan's verdict does not count: this check decides
             self.safe(self.verify_day, "completeness check")
+        if not self.force and self.seen_for(today):
+            complete = scraped and bool(self._day_confirmed.get(today))
+        else:   # nothing stored today (or --force): a good scrape, or a confirmed no-trading day, is required
+            complete = scraped and (self.last_state is not None or self.day_status == DayStatus.NO_TRADING)
+        if not complete:
+            log.error("day %s NOT complete (scrape or completeness check failed): not marked done", today)
         ev("DATABASE_SYNC_STARTED", msg="daily snapshot / prices")
         backed_up = self.backup_trades()            # includes trades the completeness check just added
         self.safe(self.sync_daily, "market_snapshot sync")
@@ -3685,15 +3685,17 @@ class Engine:
             pending_daily = self.sink is not None and not self.force and bool(self.store.unsynced_dates())
         except Exception:
             pending_daily = True
-        ok = not pending_daily and backed_up
-        ev("DATABASE_SYNC_COMPLETED" if ok else "DATABASE_SYNC_INCOMPLETE",
-           level=logging.INFO if ok else logging.ERROR,
-           msg="all trades and daily rows are in PostgreSQL" if ok else
+        synced = not pending_daily and backed_up
+        ok = synced and complete
+        ev("DATABASE_SYNC_COMPLETED" if synced else "DATABASE_SYNC_INCOMPLETE",
+           level=logging.INFO if synced else logging.ERROR,
+           msg="all trades and daily rows are in PostgreSQL" if synced else
            "pending synchronization is kept in SQLite and is retried by the next run")
         self.browser.close()
         self.pager = None
         self._purge(npt_now().date())
         self.safe(lambda: self.store.checkpoint("end of session"), "WAL checkpoint")
+        self.last_cycle_ok = ok
         return ok
 
     def _mark_cycle_done(self, today: date, ok: bool, value: str = "1") -> None:
@@ -3884,6 +3886,7 @@ class Engine:
           after 15:05    catch-up scrape + completeness check + finalization
         Then: finalize, synchronize, mark the cycle done, (the caller releases the resources)."""
         today = npt_now().date()
+        self.last_cycle_ok = True
         self.day_status = DayStatus.UNKNOWN             # market-day detection starts fresh every session
         self._evidence = []
         set_log_context(date=today, stage="startup", session="-")
@@ -3924,8 +3927,10 @@ class Engine:
             if npt_now() >= close_dt:
                 ev("FINALIZING_SESSION", stage="finalization",
                    msg="market closed for today: catch-up scrape of the full floorsheet, completeness check, finalization")
-                self.catch_up()                 # a full walk when the store is empty, else it stops on stored rows
-                ok = self.finish(verify=not self._day_confirmed.get(today)
+                scraped = self.catch_up()       # a full walk when the store is empty, else it stops on stored rows
+                if not scraped and self.seen_for(today):
+                    self._set_confirmed(today, False)
+                ok = self.finish(scraped=scraped, verify=not self._day_confirmed.get(today)
                                  and self.last_state != MarketState.PREVIOUS_DAY_DATA and bool(self.seen_for(today)))
                 self._mark_cycle_done(today, ok) if track else None
                 return
@@ -4161,8 +4166,7 @@ def main() -> int:
     parser.add_argument("--verify-snapshot", action="store_true",
                         help="only run integrity_check on the CI cache snapshot (exit 0 = clean single file) and exit")
     parser.add_argument("--no-resume-skip", action="store_true",
-                        help="never skip stored pages: every deep walk reads every page from page 1 (the behaviour "
-                             "before the smart resume existed; same as FLOORSHEET_RESUME_SKIP=0)")
+                        help="no effect: smart resume is currently inactive")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
     if args.no_resume_skip:
@@ -4203,7 +4207,11 @@ def main() -> int:
             engine.backup_trades()
             engine.release_resources("startup backup")
         engine.run(once=args.once, single_day=github, max_wait_minutes=args.max_wait_minutes)
+        if (github or args.once) and not engine.last_cycle_ok:
+            rc = 1
     except KeyboardInterrupt:
+        if github:
+            rc = 1                          # a cancelled / killed CI run did not finish its day
         ev("ENGINE_SHUTDOWN", stage="shutdown", level=logging.WARNING,
            msg="stopped by user / signal: closing the local store first, then PostgreSQL and the browser")
     finally:
