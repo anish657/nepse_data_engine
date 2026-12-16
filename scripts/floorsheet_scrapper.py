@@ -2171,8 +2171,14 @@ class ScanValidator:
             rep.repeated_pages.append(page_no)
             self.fail(f"page {page_no} only repeated contracts already collected in this walk")
         if below_known:
-            self.anomalies.append(f"page {page_no}: {below_known} new contract(s) listed below stored ones in a "
-                                  f"newest-first page (late arrival or unstable ordering)")
+            # NEPSE publishes the newest trades at the TOP of the listing. A page can therefore
+            # contain the newest unseen rows followed by the first already-stored contract and
+            # (occasionally) additional unseen rows lower on that SAME page. This is not evidence
+            # that pagination is oldest-first and must never trigger a walk to the bottom. Keep the
+            # rows already present on this page, record the observation, and let _walk_once stop
+            # at the stored boundary. The next poll starts again at page 1 and catches later rows.
+            rep.notes.append(f"page {page_no}: {below_known} unseen contract(s) appeared below the stored "
+                             f"boundary on a newest-first page; no older pages were requested")
         stat.known, stat.new = page_known, page_new
         self._stats.append(stat)
         self._expected_next = page_no + 1
@@ -2233,9 +2239,9 @@ def collect_new_rows(
       * As-of moved during the walk   -> NO retry loop and NO discard: the valid rows are returned, the report is
                                          UNCERTAIN, and the post-close full scans reconcile the day;
       * newest-first pages that reach a stored contract -> early stop (INCREMENTAL_OK);
-      * deep walk (every page needed) with stored rows and a valid checkpoint (`resume_planner`) -> the pages between
-        the top and (estimated last page - 10) are skipped, see _walk_once. Without a planner (verify_day, tests) every
-        page is read.
+      * unseen rows below the stored boundary on that same newest-first page are recorded as a note, not an ordering
+        anomaly: NEPSE publishes fresh rows at the top, so incremental polling must not continue toward the bottom;
+      * deep resume is reserved for genuine ordering anomalies that require a full reconciliation walk.
     """
     holder: dict = {}
     try:
