@@ -182,7 +182,8 @@ PAGE_SIZE_ATTEMPTS = 3
 PAGE_SIZE_WAIT_SECONDS = 10      # per attempt: wait for the table to show the new page size
 ASOF_WAIT_SECONDS = 20           # wait for a valid "As of" date + time
 EMPTY_PAGE_WAIT_SECONDS = 8      # how long to wait for rows after loading the page
-MAX_PAGES_PER_CYCLE = 400        # safety stop
+MAX_PAGES_PER_CYCLE = 400        # safety stop for first-time / reconciliation full scans
+MAX_INCREMENTAL_PAGES_PER_CYCLE = 6  # normal polling: at most 6 x 500 rows, then refresh from page 1
 DOM_POLL_SECONDS = 0.2           # poll / settle interval while waiting for the table
 
 # Warm page: keep the page open and refresh it with its Filter button instead of driver.get()
@@ -2030,9 +2031,8 @@ class ScanValidator:
 
     Structural failures (fatal -> the walk raises, NOTHING is stored): page numbering jumps, a page larger than the
     page size, a non-final page that is not full, a repeated page, a whole page skipped (SN jump).
-    Soft findings (warnings -> status UNCERTAIN, rows are still valid and stored): a page that is not sorted by
-    contract number, newest-first/oldest-first flips between pages, new contracts listed below stored ones,
-    unusable contract numbers, As-of moved during the walk.
+    Soft findings: structural/order observations and As-of movement are recorded for diagnostics. Mixed ordering
+    alone does not force a full walk during normal incremental polling.
 
     Why valid rows may be stored from an UNCERTAIN walk: a trade is immutable and keyed by its contract number, so
     storing it can never be wrong. What can be wrong is the claim "nothing is missing" - which is why the status
@@ -2131,13 +2131,15 @@ class ScanValidator:
         direction = stat.direction
         if direction == "mixed":
             rep.non_monotonic_pages.append(page_no)
-            self.anomalies.append(f"page {page_no} is not sorted by contract number "
-                                  f"({stat.desc_steps} falling / {stat.asc_steps} rising steps)")
+            # NEPSE's live table is not reliably sorted by contract number within a page.
+            # This is useful diagnostic information, but not a reason to scan every page.
+            rep.notes.append(f"page {page_no} has mixed contract ordering "
+                             f"({stat.desc_steps} falling / {stat.asc_steps} rising steps)")
         if prev is not None:
             before = prev.direction
             if before in ("asc", "desc") and direction in ("asc", "desc") and before != direction:
                 rep.direction_flips += 1
-                self.anomalies.append(f"page {page_no} ordering {direction} after page {page_no - 1} {before}")
+                rep.notes.append(f"page {page_no} ordering changed to {direction} after page {page_no - 1} {before}")
         log.log(logging.INFO if (direction in ("desc", "single") or page_no == 1) and not self.anomalies else logging.WARNING,
                 "page %d ordering: %s first=%s last=%s falling=%d rising=%d SN %s..%s", page_no, direction,
                 stat.first_contract, stat.last_contract, stat.desc_steps, stat.asc_steps, stat.sn_first, stat.sn_last)
@@ -2190,7 +2192,7 @@ class ScanValidator:
             self.fail(f"page {page_no} has {self._stats[-1].rows} rows but a next page exists "
                       f"(page size {self.page_size})")
 
-    def finish(self, final_page_reached: bool, stopped_on_known: bool, asof_end: datetime | None) -> ScanReport:
+    def finish(self, final_page_reached: bool, stopped_early: bool, asof_end: datetime | None) -> ScanReport:
         rep = self.report
         rep.asof_end = asof_end if asof_end is not None else rep.asof_end
         rep.asof_changed = rep.asof_end != rep.asof_start
@@ -2207,8 +2209,8 @@ class ScanValidator:
         if rep.asof_changed:
             rep.notes.append(f"As-of moved during the walk ({rep.asof_start} -> {rep.asof_end}): "
                              f"the provider has no stable snapshot, so a missed trade cannot be ruled out")
-        if not (final_page_reached or stopped_on_known) and not self.fatal:
-            rep.warnings.append("walk ended without reaching the final page or a stored contract")
+        if not (final_page_reached or stopped_early) and not self.fatal:
+            rep.warnings.append("walk ended without reaching the final page or an intentional incremental stop")
         if rep.duplicate_rows:
             rep.notes.append(f"{rep.duplicate_rows} contract(s) listed more than once (pages overlapped)")
         if self.fatal:
@@ -2238,10 +2240,10 @@ def collect_new_rows(
       * ordering anomaly              -> the walk continues to the final page (no early stop), report UNCERTAIN;
       * As-of moved during the walk   -> NO retry loop and NO discard: the valid rows are returned, the report is
                                          UNCERTAIN, and the post-close full scans reconcile the day;
-      * newest-first pages that reach a stored contract -> early stop (INCREMENTAL_OK);
-      * unseen rows below the stored boundary on that same newest-first page are recorded as a note, not an ordering
-        anomaly: NEPSE publishes fresh rows at the top, so incremental polling must not continue toward the bottom;
-      * deep resume is reserved for genuine ordering anomalies that require a full reconciliation walk.
+      * normal incremental polling reads at most MAX_INCREMENTAL_PAGES_PER_CYCLE pages (6 x 500), then refreshes
+        and starts again at page 1; mixed contract ordering never forces a walk to the final page;
+      * unseen rows below a stored boundary on the same page are retained, not treated as an ordering anomaly;
+      * first-time collection and explicit post-close reconciliation remain full scans.
     """
     holder: dict = {}
     try:
@@ -2463,16 +2465,23 @@ def _walk_once(pager, seen_for, expected_date, previous_day_check, holder, resum
             log.info("[RESUME] Page %d loaded and validated (requested %d, displayed %d, SN %s..%s)", page,
                      rs.landing, page, stat.sn_first, stat.sn_last)
             rs.landing = None
-        if stat.direction == "asc" or v.anomalies:
-            if not full_walk:
-                log.warning("%s; switching to a full walk to the final page",
-                            v.anomalies[-1] if v.anomalies else f"page {page} lists oldest first")
-            full_walk = True
-
-        # Early stop only on a clean newest-first page that reached stored contracts.
-        if hit_known and not full_walk and stat.direction in ("desc", "single"):
-            stopped_on_known = True
+        # In normal polling, NEPSE's mixed/unstable ordering is not a reason to walk to the
+        # bottom. We use a bounded six-page window and refresh from page 1 on the next cycle.
+        # First-time collection (full_walk=True) and explicit reconciliation still scan fully.
+        if prior_seen and not full_walk and page >= MAX_INCREMENTAL_PAGES_PER_CYCLE:
+            stopped_on_known = True  # intentional bounded incremental stop; not a completeness claim
+            if not v.new_rows:
+                v.report.notes.append(
+                    f"no new contracts found in {page} pages; refreshing and restarting from page 1"
+                )
+            else:
+                v.report.notes.append(
+                    f"incremental page limit reached ({page}); refreshing and restarting from page 1"
+                )
+            log.info("[SCAN] Incremental limit reached: %d pages (%d rows); refreshing next cycle",
+                     page, v.report.rows_read)
             break
+
         # A deep walk with stored rows: skip the pages the store already holds (smart resume, once per walk).
         if full_walk and prior_seen and resume_planner is not None and not rs.attempted:
             rs.attempted = True
