@@ -110,8 +110,8 @@ Behaviour
     a walk that must go beyond the first pages (an ordering anomaly forced a full walk, see _walk_once) re-reads
     pages the store already holds. When the day has stored contracts AND a valid persistent checkpoint
     (meta resume_ckpt:<date>, written only after a walk that reached the final page was persisted), the walk reads the
-    top pages as before, then jumps FORWARD to  max(1, estimated_last_page - 10)  (only when the estimate is above
-    15) and continues page by page to the final page. The estimate is ceil(known contracts / page size). Skipped pages
+    top pages as before, then jumps FORWARD to max(1, estimated_last_page - RESUME_OVERLAP_PAGES) and continues
+    page by page to the final page. The overlap is deliberately small (3 pages) to reduce end-of-session rescans. The estimate is ceil(known contracts / page size). Skipped pages
     are accounted for by COUNT: stored + newly read contracts must equal the rows the site lists
     ((final page - 1) * page size + rows on the final page); otherwise (or on any navigation / SN / numbering
     problem) the walk is repeated as a normal full walk from page 1. verify_day() always does full walks.
@@ -238,8 +238,8 @@ FINAL_VERIFY_ATTEMPTS = 3          # full scans tried after the close to get one
 # Smart resume of deep walks (ResumePlan / _walk_once / SeleniumPager.goto_page). Environment FLOORSHEET_RESUME_SKIP=0
 # or --no-resume-skip turns it off: every deep walk then reads every page from page 1, exactly as before.
 RESUME_SKIP_ENABLED = os.environ.get("FLOORSHEET_RESUME_SKIP", "1").strip().lower() not in ("0", "false", "no", "off")
-RESUME_MIN_LAST_PAGE = 15          # the jump is used only when the estimated last page is ABOVE this
-RESUME_OVERLAP_PAGES = 10          # start this many pages before the estimated last page (overlap buffer)
+RESUME_MIN_LAST_PAGE = 8           # avoid jumping on small floorsheets; use direct resume for deeper scans
+RESUME_OVERLAP_PAGES = 3           # re-read only the final 3 known pages as a safety overlap
 RESUME_CHECKPOINT_VERSION = 1
 
 
@@ -1971,7 +1971,7 @@ def estimate_last_page(known_count: int, page_size: int) -> int | None:
 
 
 def resume_start_page(last_page: int) -> int:
-    """The 10-page overlap rule. Pages 1..15 -> 1; 16 -> 6; 30 -> 20; 60 -> 50; 80 -> 70."""
+    """Small overlap rule. Pages 1..8 -> 1; 9 -> 6; 30 -> 27; 60 -> 57; 80 -> 77."""
     if last_page > RESUME_MIN_LAST_PAGE:
         return max(1, last_page - RESUME_OVERLAP_PAGES)
     return 1
@@ -2301,10 +2301,10 @@ def _resume_jump(pager, v: ScanValidator, rs: _ResumeRun, planner, target_date: 
         log.info("[RESUME] Estimated last page %d is not above %d (or the walk is already there): normal scan",
                  plan.last_page, RESUME_MIN_LAST_PAGE)
         return None
-    log.info("[RESUME] Resume strategy: %d-page overlap", RESUME_OVERLAP_PAGES)
+    log.info("[RESUME] Resume strategy: %d-page overlap (re-read only the tail)", RESUME_OVERLAP_PAGES)
     log.info("[RESUME] Starting page: %d", plan.start_page)
-    log.info("[RESUME] Jumping directly to page %d (pages %d-%d are covered by the stored rows)", plan.start_page,
-             page + 1, plan.start_page - 1)
+    log.info("[RESUME] Jumping directly to page %d (skipping %d already-stored page(s))", plan.start_page,
+             max(0, plan.start_page - page - 1))
     v.note_transition(page, True)                   # the page we leave must be a full page, or a next page cannot exist
     _fatal_in_walk(v, rs)
     try:
